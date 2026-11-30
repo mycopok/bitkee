@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Thermometer, Zap, Activity, MapPin, Clock } from 'lucide-react';
 import { useTranslation } from '../hooks/useTranslation';
-import { formatCompact, formatDuration, formatClock, formatTimeOfDay } from '../utils/searchFormat';
+import { formatCompact, formatDuration, formatClock, formatTimeOfDay, formatTinyPercent } from '../utils/searchFormat';
 import './SearchJournal.css';
 
 // One journal line -> text in the current language.
@@ -23,6 +23,11 @@ function lineText(line, t) {
       return t('puzzleGpuSmallRange');
     case 'selftest_ok':
       return t('journalSelftest', { cases: p.cases, seconds: p.seconds });
+    case 'coverage':
+      return t('journalCoverage', {
+        total: formatCompact(p.total),
+        percent: formatTinyPercent(Number(p.percent)),
+      });
     case 'position':
       return t('journalPosition', { percent: Number(p.percent).toFixed(2), key: `${String(p.key).slice(0, 10)}…` });
     case 'speed':

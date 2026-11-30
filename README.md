@@ -30,6 +30,18 @@ RIPEMD-160 of the compressed public key.
 The speed is shown live. So is the honest estimate: puzzle #71 has 2^70 keys, which is about
 ten thousand years at 3.5 B keys/s. This is a lottery ticket, not an income.
 
+## No key is checked twice
+
+The GPU engine keeps a file per target address (`data/coverage/<address>.txt`) with the pieces
+of the range that are already checked. A search, sequential or random, only ever takes pieces
+that are not in it, so stopping and starting again continues the work instead of repeating it.
+Jumping to another spot of the range is one point addition per GPU thread, so the random mode
+costs nothing extra. `local/gpu/test_coverage_run.py` checks this on the real card: a small
+range is walked in random order until the engine reports it done, and every key of it must be
+covered exactly once (the overshoot past stretch ends is about 0.2%).
+
+The engine waits for the card without spinning a CPU core: about 9% of one core while searching.
+
 ## Journal
 
 The search panel has two layers, so it stays readable after hours of work:
@@ -84,6 +96,7 @@ local/serve.mjs           local server: static site + bridge to the GPU engine
 local/gpu/engine.py       native GPU engine (host side, self-test, hit confirmation)
 local/gpu/kernel.py       OpenCL kernel source (field arithmetic, curve, hashes)
 local/gpu/secp.py         pure Python reference math used to check the GPU
+local/gpu/coverage.py     which keys are already checked (interval file per address)
 public/wasm/              WASM module, CPU worker, WebGPU fallback worker and shader
 wasm/btc_wasm/            Rust source of the WASM module, Dockerfile for the build
 src/                      the dashboard (React)

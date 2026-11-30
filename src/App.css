@@ -765,6 +765,10 @@ body {
   text-align: left;
 }
 
+.puzzle-engine-wide {
+  flex: 1 0 100%;
+}
+
 .puzzle-engine-error {
   color: var(--accent-danger);
 }

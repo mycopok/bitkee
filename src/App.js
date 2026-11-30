@@ -8,7 +8,7 @@ import Community from './Community/Community';
 import BottomNav from './components/BottomNav';
 import SearchJournal from './components/SearchJournal';
 import { useJournal } from './hooks/useJournal';
-import { formatCompact, durationParts } from './utils/searchFormat';
+import { formatCompact, durationParts, formatTinyPercent } from './utils/searchFormat';
 import History from './History/History';
 import axios from "axios";
 import { X, Coins, Target, ClipboardList, BookOpen, Lightbulb, AlertTriangle, BarChart3, Info } from 'lucide-react';
@@ -102,6 +102,7 @@ function App() {
   const journal = useJournal();
   const [puzzleGpuTelemetry, setPuzzleGpuTelemetry] = useState(null); // { temp, power, load }
   const [puzzlePosition, setPuzzlePosition] = useState(null);         // % диапазона, откуда идёт поиск
+  const [puzzleCovered, setPuzzleCovered] = useState(null);           // ключей диапазона проверено за все запуски
   const puzzleThreadsRef = useRef(puzzleThreads);
   const puzzleIntensityRef = useRef(puzzleIntensity);
   const puzzlePauseWhenHiddenRef = useRef(puzzlePauseWhenHidden);
@@ -720,6 +721,7 @@ function App() {
     journal.begin();
     setPuzzleGpuTelemetry(null);
     setPuzzlePosition(null);
+    setPuzzleCovered(null);
     journal.add('info', 'start', { puzzle: puzzle.name, device: useGpu ? 'gpu' : 'cpu', mode });
     if (!useGpu) {
       if (wantGpu) journal.add('warn', 'gpu_small_range');
@@ -787,6 +789,7 @@ function App() {
             const { code, params } = e.data.puzzleLog;
             journal.add(code === 'selftest_ok' ? 'ok' : 'info', code, params);
             if (code === 'position' && typeof params.percent === 'number') setPuzzlePosition(params.percent);
+            if (code === 'coverage' && typeof params.total === 'number') setPuzzleCovered(params.total);
             return;
           }
 
@@ -809,6 +812,9 @@ function App() {
             const totalSpeed = allStats.reduce((sum, s) => sum + s.speed, 0);
             setPuzzleStats(prev => ({ ...prev, checked: totalChecked, speed: totalSpeed }));
             journal.feed(totalChecked);
+            // Нативный движок сам сообщает, где он сейчас и сколько пройдено за все запуски
+            if (typeof e.data.puzzleStats.position === 'number') setPuzzlePosition(e.data.puzzleStats.position);
+            if (typeof e.data.puzzleStats.covered === 'number') setPuzzleCovered(e.data.puzzleStats.covered);
 
             // Прогресс — только в sequential
             if (typeof progress === 'number') {
@@ -2239,6 +2245,14 @@ function App() {
                       <span className="puzzle-engine-error">{t('puzzleSearchError', { error: puzzleSearchError })}</span>
                     ) : (
                       <>
+                        {typeof puzzleCovered === 'number' && puzzleCovered > 0 && (
+                          <span className="puzzle-engine-wide">
+                            {t('puzzleCoveredTotal', {
+                              total: formatCompact(puzzleCovered),
+                              percent: formatTinyPercent(puzzleCovered * 100 / Number(BigInt(selectedPuzzle.rangeSize))),
+                            })}
+                          </span>
+                        )}
                         <span>
                           {puzzleEngineInfo.kind === 'gpu'
                             ? (puzzleEngineInfo.starting

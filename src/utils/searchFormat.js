@@ -46,3 +46,12 @@ export const formatTimeOfDay = (ms) => {
   const p = (n) => String(n).padStart(2, '0');
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 };
+
+// A very small share of the range, in plain digits with three significant ones:
+// 4.28e-9 -> "0.00000000428" (no exponent notation: nobody reads that at a glance)
+export const formatTinyPercent = (percent) => {
+  if (!isFinite(percent) || percent <= 0) return '0';
+  if (percent >= 1) return percent.toFixed(2);
+  const digits = Math.min(18, 2 - Math.floor(Math.log10(percent)));
+  return percent.toFixed(digits);
+};

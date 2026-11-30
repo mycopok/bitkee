@@ -325,6 +325,29 @@ __kernel void search(
   }
 }
 
+// Move every center by the same point D = delta*G. This is how the search jumps to another
+// part of the range: one point addition per thread instead of recomputing all centers on the host.
+__kernel void shift(__global u64 *centers, __global const u64 *dpoint, __global volatile u32 *hits) {
+  const size_t j = get_global_id(0);
+  u64 cx[4], cy[4], qx[4], qy[4], dx[4], inv[4], lam[4], x3[4], y3[4], t[4];
+  for (int k = 0; k < 4; k++) {
+    cx[k] = centers[j * 8 + k]; cy[k] = centers[j * 8 + 4 + k];
+    qx[k] = dpoint[k]; qy[k] = dpoint[4 + k];
+  }
+  fe_sub(dx, qx, cx);
+  if ((dx[0] | dx[1] | dx[2] | dx[3]) == 0) { hits[1] = 1u; return; }   // center equals +-D
+  fe_inv(inv, dx);
+  fe_sub(t, qy, cy);
+  fe_mul(lam, t, inv);
+  fe_sqr(x3, lam);
+  fe_sub(x3, x3, cx);
+  fe_sub(x3, x3, qx);
+  fe_sub(t, cx, x3);
+  fe_mul(y3, lam, t);
+  fe_sub(y3, y3, cy);
+  for (int k = 0; k < 4; k++) { centers[j * 8 + k] = x3[k]; centers[j * 8 + 4 + k] = y3[k]; }
+}
+
 // Debug: the public key and hash160 the kernel computes for the center of thread 0.
 __kernel void probe(__global const u64 *centers, __global u32 *out) {
   u64 cx[4], cy[4];

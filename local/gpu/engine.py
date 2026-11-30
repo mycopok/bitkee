@@ -30,6 +30,7 @@ import numpy as np
 import pyopencl as cl
 
 import secp
+from coverage import Coverage
 from kernel import build_source
 
 MAX_HITS = 32
@@ -38,7 +39,12 @@ HITS_WORDS = 2 + MAX_HITS * 3
 DEFAULT_N = int(os.environ.get("BITKEE_GPU_THREADS", 1 << 18))
 DEFAULT_H = int(os.environ.get("BITKEE_GPU_PAIRS", 256))
 MIN_START = 1 << 40   # below this a center could collide with the table
-FOUND_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "found")
+ROOT_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+FOUND_DIR = os.path.join(ROOT_DIR, "found")
+# coverage files: which keys are already checked (BITKEE_DATA: another folder, used by the tests)
+DATA_DIR = os.environ.get("BITKEE_DATA") or os.path.join(ROOT_DIR, "data")
+CHUNK = 1 << 36       # random mode: keys checked in one spot before jumping to another (~20 s)
+SAVE_EVERY = 10.0     # seconds between saves of the stretch in progress
 
 _out_lock = threading.Lock()
 
@@ -120,9 +126,12 @@ class Gpu:
         self.span = 2 * h + 1                 # keys per thread per pass
         self.jump = n * self.span             # keys per pass
         t0 = time.perf_counter()
-        self.prg = cl.Program(self.ctx, build_source()).build(options=["-D", f"H={h}", "-D", f"MAX_HITS={MAX_HITS}"])
+        options = ["-D", f"H={h}", "-D", f"MAX_HITS={MAX_HITS}"]
+        self.prg = cl.Program(self.ctx, build_source()).build(options=options)
         self.build_s = time.perf_counter() - t0
         self.knl = cl.Kernel(self.prg, "search")
+        self.knl_shift = cl.Kernel(self.prg, "shift")
+        self.dpoint = cl.Buffer(self.ctx, cl.mem_flags.READ_WRITE, 64)
         mf = cl.mem_flags
         self.centers = cl.Buffer(self.ctx, mf.READ_WRITE, n * 64)
         self.scratch = cl.Buffer(self.ctx, mf.READ_WRITE, n * (h + 1) * 32)
@@ -133,6 +142,8 @@ class Gpu:
         self.zero_hits = np.zeros(HITS_WORDS, dtype=np.uint32)
         self.read_hits = np.zeros(HITS_WORDS, dtype=np.uint32)
         self.target = [np.uint32(0)] * 5
+        self.pass_s = 0.0      # measured seconds per pass, for sleeping while the GPU works
+        self.warm = False
 
     def set_target(self, h160):
         self.target = [np.uint32(int.from_bytes(h160[4 * k:4 * k + 4], "little")) for k in range(5)]
@@ -150,10 +161,52 @@ class Gpu:
         for p in range(passes):
             self.knl.set_args(self.centers, self.table, self.scratch, self.hits, np.uint32(p), *self.target)
             cl.enqueue_nd_range_kernel(self.queue, self.knl, (self.n,), None)
+        self.queue.flush()
+        # A blocking OpenCL call on NVIDIA spins one CPU core for the whole wait. So sleep through
+        # most of the launch and block only for its tail. The estimate of the launch time must be
+        # able to come down again: when the blocking call returns at once we overslept (the GPU
+        # sat idle), and the estimate is cut.
+        t0 = time.perf_counter()
+        expect = passes * self.pass_s
+        nap = max(0.0, expect - max(0.003, 0.06 * expect))
+        if nap:
+            time.sleep(nap)
+        t1 = time.perf_counter()
         cl.enqueue_copy(self.queue, self.read_hits, self.hits)   # blocking read = wait for the passes
+        t2 = time.perf_counter()
+        if nap and t2 - t1 < 0.001:
+            self.pass_s *= 0.7
+        elif self.warm:
+            actual = (t2 - t0) / passes
+            self.pass_s = actual if not self.pass_s else 0.7 * self.pass_s + 0.3 * actual
+        self.warm = True       # the very first launch includes one-time set-up: do not learn from it
         count, err = int(self.read_hits[0]), int(self.read_hits[1])
         hits = [tuple(int(v) for v in self.read_hits[2 + 3 * k:5 + 3 * k]) for k in range(min(count, MAX_HITS))]
         return count, err, hits
+
+    def shift(self, old_low, new_low):
+        """Move the centers from "pass covers old_low.." to "pass covers new_low..".
+
+        One point addition per thread on the GPU. The result is checked against the CPU:
+        the first center is read back and compared with a direct scalar multiplication.
+        """
+        delta = new_low - old_low
+        if delta == 0:
+            return
+        x, y = secp.mul(abs(delta))
+        if delta < 0:
+            y = secp.P - y                                # -D
+        cl.enqueue_copy(self.queue, self.dpoint, limbs([(x, y)]))
+        cl.enqueue_copy(self.queue, self.hits, self.zero_hits)
+        self.knl_shift.set_args(self.centers, self.dpoint, self.hits)
+        cl.enqueue_nd_range_kernel(self.queue, self.knl_shift, (self.n,), None)
+        cl.enqueue_copy(self.queue, self.read_hits, self.hits)
+        if int(self.read_hits[1]):
+            raise RuntimeError("shift hit a degenerate point")
+        got = np.zeros(8, dtype=np.uint64)
+        cl.enqueue_copy(self.queue, got, self.centers)   # first 64 bytes: center of thread 0
+        if got.tobytes() != limbs([secp.mul(new_low + self.h)]).tobytes():
+            raise RuntimeError("shift produced a wrong center (GPU and CPU disagree)")
 
     def hit_key(self, low_key, hit):
         """Private key of a hit, for passes that started with centers_for(low_key)."""
@@ -202,11 +255,31 @@ class Gpu:
                 got_one = sum(int(res[24 + k]) << (32 * k) for k in range(8))
                 stage = "field_mul" if got_sq != sq else "field_inv" if got_one != 1 else "hash" if got != want else "curve_or_reporting"
                 raise RuntimeError(f"gpu self-test failed at {stage}: case={case} count={count} err={err} hits={hits}")
-        return arr, len(cases)
+
+        # jumps: forward and backward, each followed by a planted key at the new place
+        low = low_key
+        moves = [(12345678901234567 + 3 * self.jump, (0, 5 % n, 3)), (-999_999_937, (1, n - 2, 4))]
+        self.upload_centers(arr)
+        for delta, case in moves:
+            self.shift(low, low + delta)
+            low += delta
+            self.set_target(secp.key_hash160(self.hit_key(low, case)))
+            count, err, hits = self.run(2)
+            if err or count != 1 or hits[0] != case:
+                raise RuntimeError(f"gpu self-test failed after a jump: delta={delta} case={case} count={count} err={err} hits={hits}")
+            low += 2 * self.jump                         # the two passes moved the centers on
+        return arr, len(cases) + len(moves)
 
 
 class Search:
-    """One running search. `poll()` is called between GPU launches to pick up commands."""
+    """One running search. `poll()` is called between GPU launches to pick up commands.
+
+    The range is walked in stretches. A stretch always starts at a key that was never checked
+    before (see coverage.py) and ends where checked keys begin, so nothing is checked twice:
+      sequential - the next unchecked piece after the previous one;
+      random     - an unchecked piece at a random spot, CHUNK keys at most, then another spot.
+    Jumping between spots is one point addition per GPU thread (Gpu.shift), so it costs nothing.
+    """
 
     def __init__(self, gpu, cmd, poll):
         self.gpu, self.cmd, self.poll = gpu, cmd, poll
@@ -224,6 +297,7 @@ class Search:
             raise RuntimeError("bad range")
         target = secp.address_to_hash160(address)
         span = end - start + 1
+        limit = end + 1                                  # exclusive end of the range
 
         emit("info", device=g.dev.name.strip(), backend="OpenCL", threads=g.n, pairs=g.h,
              keysPerPass=g.jump, stage="selftest")
@@ -232,71 +306,106 @@ class Search:
         emit("log", code="selftest_ok", cases=cases, seconds=round(time.perf_counter() - t_test, 1))
         g.set_target(target)
 
-        def announce_position(key):
-            # where in the range the search is now: the journal shows it, the key itself is not secret
-            emit("log", code="position", percent=round((key - start) * 100 / span, 4), key=f"{key:x}")
+        cov = Coverage(os.path.join(DATA_DIR, "coverage", address + ".txt"))
+        before = cov.covered(start, limit)               # checked in earlier sessions
+        if before:
+            emit("log", code="coverage", total=before, percent=before * 100 / span, pieces=len(cov.lo))
 
-        rebase_every = 60.0          # random mode: seconds between jumps to a fresh random spot
-        low = start                  # passes cover keys from `low` upward
-        need_upload, arr = True, first
-        last_rebase = time.perf_counter()
+        gpu_low = None           # the key the GPU centers currently start at (None: not uploaded)
+        pos = None               # next key to check in the current stretch (None: pick a stretch)
+        stretch_lo = stretch_end = 0
+        seq_from = start
+        announced = False
+        last_save = time.perf_counter()
         passes = 1
         checked = 0
         t_report = t_begin = time.perf_counter()
         window = [(t_begin, 0)]
         done = False
 
-        while self.running and not done:
-            now = time.perf_counter()
-            if mode == "random" and (need_upload or now - last_rebase >= rebase_every):
-                room = span - g.jump
-                low = start + (secrets.randbelow(room) if room > 0 else 0)
-                arr = g.centers_for(low)
-                need_upload, last_rebase = True, time.perf_counter()
-            if need_upload:
-                g.upload_centers(arr)
-                need_upload = False
-                announce_position(low)
+        try:
+            while self.running and not done:
+                if pos is None:
+                    if mode == "random":
+                        seg = cov.next_free(start + secrets.randbelow(span), limit) or cov.next_free(start, limit)
+                    else:
+                        seg = cov.next_free(seq_from, limit)
+                    if seg is None:
+                        done = True                      # every key of the range is checked
+                        break
+                    pos, stretch_end = seg
+                    if mode == "random":
+                        stretch_end = min(stretch_end, pos + CHUNK)
+                    stretch_lo = pos
+                    if gpu_low is None:
+                        g.upload_centers(first)
+                        gpu_low = start
+                    if gpu_low != pos:
+                        g.shift(gpu_low, pos)
+                        gpu_low = pos
+                    if not announced:
+                        # where the search begins; later positions are shown live, not logged
+                        emit("log", code="position", percent=round((pos - start) * 100 / span, 4), key=f"{pos:x}")
+                        announced = True
 
-            t0 = time.perf_counter()
-            count, err, hits = g.run(passes)
-            elapsed = time.perf_counter() - t0
-            if err:
-                raise RuntimeError("degenerate batch (center collided with the table)")
-            if count:
-                for hit in hits:
-                    key = g.hit_key(low, hit)
-                    if secp.key_to_address(key) == address:      # CPU confirmation
-                        self.found(key, address, checked)
-                        return
-                raise RuntimeError("GPU reported a hit that the CPU did not confirm")
+                # do not run far past the end of the stretch
+                run_passes = max(1, min(passes, -(-(stretch_end - pos) // g.jump)))
+                t0 = time.perf_counter()
+                count, err, hits = g.run(run_passes)
+                elapsed = time.perf_counter() - t0
+                if err:
+                    raise RuntimeError("degenerate batch (center collided with the table)")
+                if count:
+                    for hit in hits:
+                        key = g.hit_key(pos, hit)
+                        if secp.key_to_address(key) == address:      # CPU confirmation
+                            self.found(key, address, checked)
+                            return
+                    raise RuntimeError("GPU reported a hit that the CPU did not confirm")
 
-            checked += g.jump * passes
-            low += g.jump * passes
-            if mode != "random" and low > end:
-                done = True
+                advance = g.jump * run_passes
+                pos += advance
+                gpu_low = pos
+                checked += advance
 
-            # keep one launch near the target slice (shorter when a pause is requested)
-            slice_s = 0.04 if self.throttle else 0.25
-            ideal = passes * slice_s / max(elapsed, 1e-4)
-            passes = max(1, min(64, round((passes + ideal) / 2)))
+                now = time.perf_counter()
+                finished = pos >= stretch_end
+                if finished or now - last_save >= SAVE_EVERY:
+                    cov.add(stretch_lo, pos)
+                    last_save = now
+                cur = pos
+                if finished:
+                    seq_from, pos = pos, None
 
-            now = time.perf_counter()
-            window.append((now, checked))
-            while len(window) > 2 and now - window[0][0] > 2.0:
-                window.pop(0)
-            if now - t_report >= 0.5 or done:
-                dt = now - window[0][0]
-                speed = int((checked - window[0][1]) / dt) if dt > 0 else 0
-                progress = None
-                if mode != "random":
-                    progress = min(100.0, max(0.0, (low - start) * 100 / span))
-                emit("stats", checked=checked, speed=speed, progress=progress, done=done)
-                t_report = now
+                # keep one launch near the target slice (shorter when a pause is requested)
+                if run_passes == passes:
+                    slice_s = 0.04 if self.throttle else 0.25
+                    ideal = passes * slice_s / max(elapsed, 1e-4)
+                    passes = max(1, min(64, round((passes + ideal) / 2)))
 
-            self.poll(self)
-            if self.throttle:
-                time.sleep(self.throttle / 1000)
+                window.append((now, checked))
+                while len(window) > 2 and now - window[0][0] > 2.0:
+                    window.pop(0)
+                if now - t_report >= 0.5:
+                    dt = now - window[0][0]
+                    speed = int((checked - window[0][1]) / dt) if dt > 0 else 0
+                    position = min(100.0, max(0.0, (cur - start) * 100 / span))
+                    emit("stats", checked=checked, speed=speed, position=position,
+                         progress=position if mode != "random" else None,
+                         covered=before + checked, done=False)
+                    t_report = now
+
+                self.poll(self)
+                if self.throttle:
+                    time.sleep(self.throttle / 1000)
+        finally:
+            # stopped in the middle of a stretch (or failed): what was checked stays checked
+            if pos is not None and pos > stretch_lo:
+                cov.add(stretch_lo, pos)
+
+        if done:
+            emit("stats", checked=checked, speed=0, position=100.0, progress=100.0,
+                 covered=before + checked, done=True)
 
     def found(self, key, address, checked):
         wif = secp.key_to_wif(key)
@@ -377,6 +486,7 @@ def bench(seconds=6.0, n=DEFAULT_N, h=DEFAULT_H):
     t0 = time.perf_counter()
     arr, _ = gpu.self_test(start)
     selftest_s = time.perf_counter() - t0
+    cpu0 = time.process_time()
     gpu.set_target(b"\xee" * 20)
     gpu.upload_centers(arr)
     gpu.run(1)
@@ -387,6 +497,7 @@ def bench(seconds=6.0, n=DEFAULT_N, h=DEFAULT_H):
     dt = time.perf_counter() - t_begin
     print(json.dumps({"device": gpu.dev.name.strip(), "threads": gpu.n, "pairs": gpu.h,
                       "build_s": round(gpu.build_s, 2), "selftest_s": round(selftest_s, 2),
+                      "host_cpu_pct": round((time.process_time() - cpu0) / max(dt, 1e-9) * 100),
                       "keys_per_s": int(checked / dt), "mkeys": round(checked / dt / 1e6, 1)}))
 
 

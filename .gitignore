@@ -62,3 +62,4 @@ cli-fast/puzzle_*_found.txt
 local/.venv/
 __pycache__/
 found/
+data/
