@@ -49,6 +49,11 @@ export function createNativeGpuWorker(token) {
             send({ puzzleStats: { keysChecked: ev.checked, speed: ev.speed, progress: ev.progress, running: !ev.done, done: !!ev.done } });
           } else if (ev.ev === 'found') {
             send({ puzzleResult: { found: true, private_key_hex: ev.hex, private_key_wif: ev.wif, address_found: ev.address, keys_checked: ev.checked } });
+          } else if (ev.ev === 'log') {
+            const { ev: _ev, code, ...params } = ev;
+            send({ puzzleLog: { code, params } });
+          } else if (ev.ev === 'gpu') {
+            send({ puzzleGpu: { temp: ev.temp, power: ev.power, load: ev.load } });
           } else if (ev.ev === 'error') {
             send({ puzzleError: ev.msg });
           }

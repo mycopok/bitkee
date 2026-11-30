@@ -6,6 +6,8 @@ Runs as a child process of local/serve.mjs and talks JSON lines:
            "mode": "sequential" | "random", "throttle": <ms>}
           {"cmd": "throttle", "ms": <ms>}   {"cmd": "stop"}   {"cmd": "quit"}
   stdout  {"ev": "ready", ...}  {"ev": "info", ...}  {"ev": "stats", ...}
+          {"ev": "log", "code": ...}   things worth a line in the dashboard journal
+          {"ev": "gpu", ...}           card telemetry (temperature, power, load), every few seconds
           {"ev": "found", ...}  {"ev": "error", ...}  {"ev": "stopped"}
 
 Also usable by hand:  python engine.py bench [seconds]   /   python engine.py selftest
@@ -19,6 +21,7 @@ import json
 import os
 import queue
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -62,6 +65,41 @@ def pick_device():
     if best is None:
         raise RuntimeError("no OpenCL GPU found")
     return best[1]
+
+
+class Telemetry:
+    """Card temperature / power / load from nvidia-smi while a search is running.
+
+    Best effort: on a card without nvidia-smi it simply stays silent.
+    """
+
+    def __init__(self, device_name):
+        self.device_name = device_name
+        self.active = False
+        self.broken = False
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _read(self):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # no console window flashing on Windows
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,temperature.gpu,power.draw,utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, creationflags=flags).stdout
+        rows = [[c.strip() for c in line.split(",")] for line in out.splitlines() if line.strip()]
+        rows = [r for r in rows if len(r) == 4]
+        if not rows:
+            raise RuntimeError("no rows")
+        row = next((r for r in rows if r[0] in self.device_name or self.device_name in r[0]), rows[0])
+        return {"temp": int(float(row[1])), "power": int(float(row[2])), "load": int(float(row[3]))}
+
+    def _loop(self):
+        while not self.broken:
+            if self.active:
+                try:
+                    emit("gpu", **self._read())
+                except Exception:  # noqa: BLE001 - not an NVIDIA card or no nvidia-smi: stay silent
+                    self.broken = True
+            time.sleep(3)
 
 
 def limbs(points):
@@ -164,7 +202,7 @@ class Gpu:
                 got_one = sum(int(res[24 + k]) << (32 * k) for k in range(8))
                 stage = "field_mul" if got_sq != sq else "field_inv" if got_one != 1 else "hash" if got != want else "curve_or_reporting"
                 raise RuntimeError(f"gpu self-test failed at {stage}: case={case} count={count} err={err} hits={hits}")
-        return arr
+        return arr, len(cases)
 
 
 class Search:
@@ -189,8 +227,14 @@ class Search:
 
         emit("info", device=g.dev.name.strip(), backend="OpenCL", threads=g.n, pairs=g.h,
              keysPerPass=g.jump, stage="selftest")
-        first = g.self_test(start)
+        t_test = time.perf_counter()
+        first, cases = g.self_test(start)
+        emit("log", code="selftest_ok", cases=cases, seconds=round(time.perf_counter() - t_test, 1))
         g.set_target(target)
+
+        def announce_position(key):
+            # where in the range the search is now: the journal shows it, the key itself is not secret
+            emit("log", code="position", percent=round((key - start) * 100 / span, 4), key=f"{key:x}")
 
         rebase_every = 60.0          # random mode: seconds between jumps to a fresh random spot
         low = start                  # passes cover keys from `low` upward
@@ -212,6 +256,7 @@ class Search:
             if need_upload:
                 g.upload_centers(arr)
                 need_upload = False
+                announce_position(low)
 
             t0 = time.perf_counter()
             count, err, hits = g.run(passes)
@@ -289,6 +334,7 @@ def serve():
         return 1
     emit("ready", device=gpu.dev.name.strip(), backend="OpenCL", threads=gpu.n, pairs=gpu.h,
          buildSeconds=round(gpu.build_s, 2))
+    telemetry = Telemetry(gpu.dev.name.strip())
 
     pending = []
 
@@ -315,10 +361,12 @@ def serve():
             if name == "stop":
                 emit("stopped")
             continue
+        telemetry.active = True
         try:
             Search(gpu, cmd, poll).run()
         except Exception as e:  # noqa: BLE001
             emit("error", msg=str(e))
+        telemetry.active = False
         emit("stopped")
 
 
@@ -327,7 +375,7 @@ def bench(seconds=6.0, n=DEFAULT_N, h=DEFAULT_H):
     gpu = Gpu(n, h)
     start = 1 << 70
     t0 = time.perf_counter()
-    arr = gpu.self_test(start)
+    arr, _ = gpu.self_test(start)
     selftest_s = time.perf_counter() - t0
     gpu.set_target(b"\xee" * 20)
     gpu.upload_centers(arr)

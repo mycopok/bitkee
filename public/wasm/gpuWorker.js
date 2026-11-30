@@ -270,7 +270,9 @@ async function runSearch(search) {
     const g = await initGpu(cfg);
     self.postMessage({ puzzleInfo: { device: g.adapterName, threads: g.N, batch: g.M, initMs: Math.round(performance.now() - t0) } });
 
+    const tTest = performance.now();
     await selfTest(g, start - 1n);
+    self.postMessage({ puzzleLog: { code: 'selftest_ok', params: { cases: 3, seconds: Math.round((performance.now() - tTest) / 100) / 10 } } });
     if (!running) return;
 
     setParams(g, hashWords(targetBytes), false);
@@ -286,6 +288,10 @@ async function runSearch(search) {
     let lastReport = startTime;
     const win = [{ t: startTime, c: 0 }];         // sliding window for the live speed
     let done = false;
+    const announcePosition = () => {
+      const pos = baseKey + 1n - start;
+      self.postMessage({ puzzleLog: { code: 'position', params: { percent: Number((pos * 1000000n) / span) / 10000, key: (baseKey + 1n).toString(16) } } });
+    };
 
     while (running && !done) {
       if (gpu !== g) return fail('gpu_device_lost: ' + (g.lost || 'unknown'));
@@ -296,10 +302,13 @@ async function runSearch(search) {
           baseKey = start - 1n + (room > 0n ? randomBigIntBelow(room) : 0n);
           setBases(g, baseKey);
           submitsSinceRebase = 0;
+          // a jump every few submits is too chatty for the journal: announce the first one only
+          if (keysChecked === 0) announcePosition();
         }
       } else if (submitsSinceRebase >= REBASE_EVERY && keysChecked === 0) {
         setBases(g, baseKey);
         submitsSinceRebase = 0;
+        announcePosition();
       }
 
       const tSubmit = performance.now();

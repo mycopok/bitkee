@@ -19,8 +19,8 @@ Close the console window to stop everything.
 
 | Device | Where it runs | Speed (measured on an RTX 5080 machine) |
 |---|---|---|
-| CPU | WebAssembly workers in the browser | about 1.7 M keys/s per core |
-| GPU | native OpenCL engine (`local/gpu`) started by the local server | about 3.6 B keys/s |
+| CPU | WebAssembly workers in the browser | about 39 M keys/s on 32 threads |
+| GPU | native OpenCL engine (`local/gpu`) started by the local server | about 3.5 B keys/s |
 | GPU fallback | WebGPU in the browser, used when the native engine is not installed | about 0.8 B keys/s |
 
 All three use the same method: one scalar multiplication to get a base point, then consecutive
@@ -28,7 +28,20 @@ keys by point addition with a batched field inversion (Montgomery's trick), then
 RIPEMD-160 of the compressed public key.
 
 The speed is shown live. So is the honest estimate: puzzle #71 has 2^70 keys, which is about
-ten thousand years at 3.6 B keys/s. This is a lottery ticket, not an income.
+ten thousand years at 3.5 B keys/s. This is a lottery ticket, not an income.
+
+## Journal
+
+The search panel has two layers, so it stays readable after hours of work:
+
+- live values that change in place: speed, keys checked, search time, position in the range,
+  card temperature, power draw and load;
+- an event journal where a line appears only when something happened: start, engine ready,
+  self-test, new search position, a summary once a minute (every ten minutes after the first
+  ten), the speed dropping by a quarter or more and coming back, the card getting hot, stop,
+  a find, errors.
+
+Private keys are never written to the journal or to the browser console.
 
 ## Why the results can be trusted
 

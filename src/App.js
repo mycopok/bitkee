@@ -6,6 +6,9 @@ import PageNumber from './PageNumber/PageNumber';
 import Results from './Results/Results';
 import Community from './Community/Community';
 import BottomNav from './components/BottomNav';
+import SearchJournal from './components/SearchJournal';
+import { useJournal } from './hooks/useJournal';
+import { formatCompact, durationParts } from './utils/searchFormat';
 import History from './History/History';
 import axios from "axios";
 import { X, Coins, Target, ClipboardList, BookOpen, Lightbulb, AlertTriangle, BarChart3, Info } from 'lucide-react';
@@ -24,32 +27,6 @@ import { useTranslation } from './hooks/useTranslation';
 
 import foundReceived from './Sounds/foundReceived.mp3';
 import foundFinal from './Sounds/foundFinal.mp3';
-
-// 97200000 -> "97.2 M"
-const formatCompact = (n) => {
-  if (!isFinite(n) || n <= 0) return '0';
-  const units = [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']];
-  for (const [v, suffix] of units) {
-    if (n >= v) {
-      const x = n / v;
-      return `${x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2)} ${suffix}`;
-    }
-  }
-  return String(Math.round(n));
-};
-
-// seconds -> [value, translation key of the unit]
-const durationParts = (seconds) => {
-  const YEAR = 31557600;
-  if (seconds >= YEAR * 1e9) return [seconds / YEAR / 1e9, 'unitBillionYears'];
-  if (seconds >= YEAR * 1e6) return [seconds / YEAR / 1e6, 'unitMillionYears'];
-  if (seconds >= YEAR * 1e3) return [seconds / YEAR / 1e3, 'unitThousandYears'];
-  if (seconds >= YEAR) return [seconds / YEAR, 'unitYears'];
-  if (seconds >= 86400) return [seconds / 86400, 'unitDays'];
-  if (seconds >= 3600) return [seconds / 3600, 'unitHours'];
-  if (seconds >= 60) return [seconds / 60, 'unitMinutes'];
-  return [seconds, 'unitSeconds'];
-};
 
 function App() {
   const { t } = useTranslation();
@@ -121,6 +98,10 @@ function App() {
   useEffect(() => { puzzleDeviceRef.current = puzzleDevice; localStorage.setItem('puzzleDevice', puzzleDevice); }, [puzzleDevice]);
   const [puzzleEngineInfo, setPuzzleEngineInfo] = useState(null); // чем сейчас считаем: { kind, device, threads, starting, smallRange }
   const [puzzleSearchError, setPuzzleSearchError] = useState(null);
+  // Журнал поиска: события (journal.lines) + живые значения (телеметрия карты, позиция в диапазоне)
+  const journal = useJournal();
+  const [puzzleGpuTelemetry, setPuzzleGpuTelemetry] = useState(null); // { temp, power, load }
+  const [puzzlePosition, setPuzzlePosition] = useState(null);         // % диапазона, откуда идёт поиск
   const puzzleThreadsRef = useRef(puzzleThreads);
   const puzzleIntensityRef = useRef(puzzleIntensity);
   const puzzlePauseWhenHiddenRef = useRef(puzzlePauseWhenHidden);
@@ -153,6 +134,7 @@ function App() {
   // Multi-threaded puzzle search
   const puzzleWorkersRef = useRef([]);
   const puzzleWorkerStatsRef = useRef({}); // Stats per worker: { workerId: { checked, speed } }
+  const puzzleWorkerDoneRef = useRef({});  // воркеры, прошедшие свой кусок диапазона до конца
 
   const [loading, setLoading] = useState(false);
   const [loadingMsg, setLoadingMsg] = useState(null);
@@ -684,7 +666,9 @@ function App() {
   // Compute current throttle ms based on intensity and tab visibility
   const computePuzzleThrottle = () => {
     const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-    if (hidden && puzzlePauseWhenHiddenRef.current) return PUZZLE_HIDDEN_THROTTLE_MS;
+    // Нативный движок считает вне браузера: скрытая вкладка ему не мешает, тормозить незачем.
+    const inBrowser = !(puzzleDeviceRef.current === 'gpu' && nativeEngineRef.current);
+    if (hidden && inBrowser && puzzlePauseWhenHiddenRef.current) return PUZZLE_HIDDEN_THROTTLE_MS;
     return PUZZLE_INTENSITY_THROTTLE[puzzleIntensityRef.current] ?? 10;
   };
 
@@ -733,6 +717,14 @@ function App() {
       ? { kind: 'gpu', device: null, starting: true }
       : { kind: 'cpu', threads: numWorkers, smallRange: wantGpu });
     const mode = puzzleSearchModeRef.current;
+    journal.begin();
+    setPuzzleGpuTelemetry(null);
+    setPuzzlePosition(null);
+    journal.add('info', 'start', { puzzle: puzzle.name, device: useGpu ? 'gpu' : 'cpu', mode });
+    if (!useGpu) {
+      if (wantGpu) journal.add('warn', 'gpu_small_range');
+      journal.add('info', 'engine_cpu', { threads: numWorkers });
+    }
     const throttleMs = computePuzzleThrottle();
     const startPercent = puzzleStartPercentRef.current || 0;
     console.log(`Starting puzzle search: ${numWorkers} workers, mode=${mode}, throttleMs=${throttleMs}, startPercent=${startPercent}% for:`, puzzle.address);
@@ -743,6 +735,7 @@ function App() {
     setTotalReceived(0);
     puzzleWorkerStatsRef.current = {};
     puzzleWorkerProgressRef.current = {};
+    puzzleWorkerDoneRef.current = {};
     setPuzzleSequentialProgress(0);
 
     // Останавливаем старые воркеры если есть
@@ -765,6 +758,7 @@ function App() {
         worker.onerror = (err) => {
           console.error(`Worker ${workerId} crashed:`, err.message);
           setPuzzleSearchError(err.message || 'worker crashed');
+          journal.add('error', 'error', { error: err.message || 'worker crashed' });
           stopPuzzleSearch();
           puzzleModeRef.current = false;
           setAutoRunning(false);
@@ -780,6 +774,26 @@ function App() {
               threads: e.data.puzzleInfo.threads,
               starting: true,
             });
+            journal.add('info', 'engine_gpu', {
+              device: e.data.puzzleInfo.device,
+              backend: e.data.puzzleInfo.backend || 'WebGPU',
+              threads: e.data.puzzleInfo.threads,
+            });
+            return;
+          }
+
+          // Событие для журнала от движка (самопроверка, новый участок поиска)
+          if (e.data.puzzleLog) {
+            const { code, params } = e.data.puzzleLog;
+            journal.add(code === 'selftest_ok' ? 'ok' : 'info', code, params);
+            if (code === 'position' && typeof params.percent === 'number') setPuzzlePosition(params.percent);
+            return;
+          }
+
+          // Телеметрия видеокарты: живые значения, в журнал попадает только перегрев
+          if (e.data.puzzleGpu) {
+            setPuzzleGpuTelemetry(e.data.puzzleGpu);
+            journal.telemetry(e.data.puzzleGpu);
             return;
           }
 
@@ -794,6 +808,7 @@ function App() {
             const totalChecked = allStats.reduce((sum, s) => sum + s.checked, 0);
             const totalSpeed = allStats.reduce((sum, s) => sum + s.speed, 0);
             setPuzzleStats(prev => ({ ...prev, checked: totalChecked, speed: totalSpeed }));
+            journal.feed(totalChecked);
 
             // Прогресс — только в sequential
             if (typeof progress === 'number') {
@@ -802,6 +817,18 @@ function App() {
               if (progresses.length > 0) {
                 const avg = progresses.reduce((a, b) => a + b, 0) / numWorkers;
                 setPuzzleSequentialProgress(avg);
+                setPuzzlePosition(avg);
+              }
+            }
+
+            // Последовательный режим дошёл до конца диапазона
+            if (e.data.puzzleStats.done) {
+              puzzleWorkerDoneRef.current[workerId] = true;
+              if (Object.keys(puzzleWorkerDoneRef.current).length >= numWorkers) {
+                journal.add('info', 'range_done', { total: totalChecked });
+                stopPuzzleSearch();
+                puzzleModeRef.current = false;
+                setAutoRunning(false);
               }
             }
             return;
@@ -811,6 +838,7 @@ function App() {
           if (e.data.puzzleError) {
             console.error(`Worker ${workerId} aborted:`, e.data.puzzleError);
             setPuzzleSearchError(String(e.data.puzzleError));
+            journal.add('error', 'error', { error: String(e.data.puzzleError) });
             stopPuzzleSearch();
             puzzleModeRef.current = false;
             setAutoRunning(false);
@@ -820,6 +848,7 @@ function App() {
           // Puzzle search result (found!)
           if (e.data.puzzleResult) {
             console.log(`Worker ${workerId} found the key!`);
+            journal.add('ok', 'found', { address: e.data.puzzleResult.address_found });
             // Останавливаем все воркеры
             stopPuzzleSearch();
             handlePuzzleSearchResult(e.data.puzzleResult);
@@ -858,6 +887,10 @@ function App() {
 
   // React to intensity changes while search is running
   useEffect(() => {
+    if (puzzleWorkersRef.current.length > 0) {
+      journal.add('info', 'intensity', { name: puzzleIntensity });
+      journal.resettle(); // обычная скорость теперь другая: падение считаем от новой
+    }
     updatePuzzleThrottle();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [puzzleIntensity, puzzlePauseWhenHidden]);
@@ -2154,6 +2187,8 @@ function App() {
                     </div>
                   </div>
 
+                  {/* Только для счёта в браузере: нативному движку скрытая вкладка не мешает */}
+                  {!(puzzleDevice === 'gpu' && nativeEngine) && (
                   <label className="puzzle-setting-checkbox">
                     <input
                       type="checkbox"
@@ -2162,6 +2197,7 @@ function App() {
                     />
                     <span>{t('puzzlePauseWhenHidden')}</span>
                   </label>
+                  )}
                 </div>
 
                 {puzzleStats.startTime && (
@@ -2183,6 +2219,17 @@ function App() {
                       </div>
                     )}
                   </div>
+                )}
+
+                {/* Журнал: живые значения + события поиска */}
+                {puzzleStats.startTime && (
+                  <SearchJournal
+                    lines={journal.lines}
+                    running={autoRunning}
+                    startTime={puzzleStats.startTime}
+                    gpu={puzzleGpuTelemetry}
+                    position={puzzlePosition}
+                  />
                 )}
 
                 {/* Чем считаем прямо сейчас + честная оценка времени на весь диапазон */}
@@ -2221,6 +2268,7 @@ function App() {
                     initializeAudio();
                     if (autoRunning) {
                       // Stop - keep stats visible, worker keeps running until stopped
+                      journal.add('info', 'stopped', journal.totals());
                       stopPuzzleSearch();
                       puzzleModeRef.current = false;
                       setAutoRunning(false);
