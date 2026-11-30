@@ -24,6 +24,32 @@ import { useTranslation } from './hooks/useTranslation';
 import foundReceived from './Sounds/foundReceived.mp3';
 import foundFinal from './Sounds/foundFinal.mp3';
 
+// 97200000 -> "97.2 M"
+const formatCompact = (n) => {
+  if (!isFinite(n) || n <= 0) return '0';
+  const units = [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']];
+  for (const [v, suffix] of units) {
+    if (n >= v) {
+      const x = n / v;
+      return `${x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2)} ${suffix}`;
+    }
+  }
+  return String(Math.round(n));
+};
+
+// seconds -> [value, translation key of the unit]
+const durationParts = (seconds) => {
+  const YEAR = 31557600;
+  if (seconds >= YEAR * 1e9) return [seconds / YEAR / 1e9, 'unitBillionYears'];
+  if (seconds >= YEAR * 1e6) return [seconds / YEAR / 1e6, 'unitMillionYears'];
+  if (seconds >= YEAR * 1e3) return [seconds / YEAR / 1e3, 'unitThousandYears'];
+  if (seconds >= YEAR) return [seconds / YEAR, 'unitYears'];
+  if (seconds >= 86400) return [seconds / 86400, 'unitDays'];
+  if (seconds >= 3600) return [seconds / 3600, 'unitHours'];
+  if (seconds >= 60) return [seconds / 60, 'unitMinutes'];
+  return [seconds, 'unitSeconds'];
+};
+
 function App() {
   const { t } = useTranslation();
   
@@ -73,6 +99,17 @@ function App() {
     return isFinite(stored) && stored >= 0 && stored <= 100 ? stored : 0;
   });
   const [puzzleSequentialProgress, setPuzzleSequentialProgress] = useState(0); // 0..100, среднее по воркерам
+  // Устройство поиска: процессор (WASM-воркеры) или видеокарта (WebGPU)
+  const PUZZLE_GPU_AVAILABLE = typeof navigator !== 'undefined' && !!navigator.gpu;
+  const PUZZLE_GPU_MIN_BITS = 41; // на меньших диапазонах базовая точка может совпасть с таблицей: считаем на CPU
+  const [puzzleDevice, setPuzzleDevice] = useState(() => {
+    const stored = localStorage.getItem('puzzleDevice');
+    return stored === 'gpu' && PUZZLE_GPU_AVAILABLE ? 'gpu' : 'cpu';
+  });
+  const puzzleDeviceRef = useRef(puzzleDevice);
+  useEffect(() => { puzzleDeviceRef.current = puzzleDevice; localStorage.setItem('puzzleDevice', puzzleDevice); }, [puzzleDevice]);
+  const [puzzleEngineInfo, setPuzzleEngineInfo] = useState(null); // чем сейчас считаем: { kind, device, threads, starting, smallRange }
+  const [puzzleSearchError, setPuzzleSearchError] = useState(null);
   const puzzleThreadsRef = useRef(puzzleThreads);
   const puzzleIntensityRef = useRef(puzzleIntensity);
   const puzzlePauseWhenHiddenRef = useRef(puzzlePauseWhenHidden);
@@ -675,7 +712,14 @@ function App() {
       return;
     }
 
-    const numWorkers = Math.max(1, Math.min(PUZZLE_MAX_THREADS, puzzleThreadsRef.current || 1));
+    const wantGpu = puzzleDeviceRef.current === 'gpu' && PUZZLE_GPU_AVAILABLE;
+    const useGpu = wantGpu && puzzle.bits >= PUZZLE_GPU_MIN_BITS;
+    // Видеокарта: один воркер, он сам раздаёт работу потокам GPU.
+    const numWorkers = useGpu ? 1 : Math.max(1, Math.min(PUZZLE_MAX_THREADS, puzzleThreadsRef.current || 1));
+    setPuzzleSearchError(null);
+    setPuzzleEngineInfo(useGpu
+      ? { kind: 'gpu', device: null, starting: true }
+      : { kind: 'cpu', threads: numWorkers, smallRange: wantGpu });
     const mode = puzzleSearchModeRef.current;
     const throttleMs = computePuzzleThrottle();
     const startPercent = puzzleStartPercentRef.current || 0;
@@ -701,12 +745,27 @@ function App() {
     // Создаём новые воркеры
     for (let i = 0; i < numWorkers; i++) {
       try {
-        const worker = await createAddressWorker();
+        const worker = useGpu ? new Worker('/wasm/gpuWorker.js') : await createAddressWorker();
         const workerId = i;
 
+        worker.onerror = (err) => {
+          console.error(`Worker ${workerId} crashed:`, err.message);
+          setPuzzleSearchError(err.message || 'worker crashed');
+          stopPuzzleSearch();
+          puzzleModeRef.current = false;
+          setAutoRunning(false);
+        };
+
         worker.onmessage = (e) => {
+          // GPU worker: adapter name, sent once the device is ready (self-test still running)
+          if (e.data.puzzleInfo) {
+            setPuzzleEngineInfo({ kind: 'gpu', device: e.data.puzzleInfo.device, threads: e.data.puzzleInfo.threads, starting: true });
+            return;
+          }
+
           // Puzzle stats update
           if (e.data.puzzleStats) {
+            setPuzzleEngineInfo(prev => (prev && prev.starting ? { ...prev, starting: false } : prev));
             const { keysChecked, speed, progress } = e.data.puzzleStats;
             puzzleWorkerStatsRef.current[workerId] = { checked: keysChecked, speed };
 
@@ -731,6 +790,7 @@ function App() {
           // Worker aborted (invalid input / failed self-check): stop everything, don't spin silently
           if (e.data.puzzleError) {
             console.error(`Worker ${workerId} aborted:`, e.data.puzzleError);
+            setPuzzleSearchError(String(e.data.puzzleError));
             stopPuzzleSearch();
             puzzleModeRef.current = false;
             setAutoRunning(false);
@@ -1994,6 +2054,35 @@ function App() {
 
                   <div className="puzzle-setting-row">
                     <span className="puzzle-setting-label">
+                      {t('puzzleDevice')}
+                      <span className="info-tip" tabIndex={0}>
+                        <Info size={13} />
+                        <span className="info-pop">{PUZZLE_GPU_AVAILABLE ? t('puzzleDeviceInfo') : t('puzzleGpuUnavailable')}</span>
+                      </span>
+                    </span>
+                    <div className="puzzle-segmented">
+                      <button
+                        type="button"
+                        className={`puzzle-segmented-btn ${puzzleDevice === 'cpu' ? 'active' : ''}`}
+                        disabled={autoRunning}
+                        onClick={() => setPuzzleDevice('cpu')}
+                      >
+                        {t('puzzleDeviceCpu')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`puzzle-segmented-btn ${puzzleDevice === 'gpu' ? 'active' : ''}`}
+                        disabled={autoRunning || !PUZZLE_GPU_AVAILABLE}
+                        onClick={() => setPuzzleDevice('gpu')}
+                      >
+                        {t('puzzleDeviceGpu')}
+                      </button>
+                    </div>
+                  </div>
+
+                  {puzzleDevice !== 'gpu' && (
+                  <div className="puzzle-setting-row">
+                    <span className="puzzle-setting-label">
                       {t('puzzleThreads')} <strong>{puzzleThreads}</strong> / {PUZZLE_MAX_THREADS}
                     </span>
                     <input
@@ -2007,6 +2096,7 @@ function App() {
                       className="puzzle-slider"
                     />
                   </div>
+                  )}
 
                   <div className="puzzle-setting-row">
                     <span className="puzzle-setting-label">
@@ -2057,18 +2147,45 @@ function App() {
                 {puzzleStats.startTime && (
                   <div className="puzzle-stats-section">
                     <div className="puzzle-stat-item">
-                      <span className="stat-value">{puzzleStats.checked.toLocaleString()}</span>
-                      <span className="stat-label">{t('keysChecked')}</span>
+                      <span className="stat-value stat-value-live" title={puzzleStats.speed.toLocaleString()}>
+                        {autoRunning ? formatCompact(puzzleStats.speed) : '0'}
+                      </span>
+                      <span className="stat-label">{t('keysPerSec')}</span>
                     </div>
                     <div className="puzzle-stat-item">
-                      <span className="stat-value">~{puzzleStats.speed.toLocaleString()}</span>
-                      <span className="stat-label">{t('keysPerSec')}</span>
+                      <span className="stat-value" title={puzzleStats.checked.toLocaleString()}>{formatCompact(puzzleStats.checked)}</span>
+                      <span className="stat-label">{t('keysChecked')}</span>
                     </div>
                     {puzzleSearchMode === 'sequential' && (
                       <div className="puzzle-stat-item">
                         <span className="stat-value">{puzzleSequentialProgress.toFixed(4)}%</span>
                         <span className="stat-label">{t('puzzleProgress')}</span>
                       </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Чем считаем прямо сейчас + честная оценка времени на весь диапазон */}
+                {puzzleStats.startTime && (puzzleEngineInfo || puzzleSearchError) && (
+                  <div className="puzzle-engine-line">
+                    {puzzleSearchError ? (
+                      <span className="puzzle-engine-error">{t('puzzleSearchError', { error: puzzleSearchError })}</span>
+                    ) : (
+                      <>
+                        <span>
+                          {puzzleEngineInfo.kind === 'gpu'
+                            ? (puzzleEngineInfo.starting
+                                ? t('puzzleGpuStarting')
+                                : `${t('puzzleDeviceGpu')}${puzzleEngineInfo.device ? ': ' + puzzleEngineInfo.device : ''}`)
+                            : `${puzzleEngineInfo.smallRange ? t('puzzleGpuSmallRange') + ' ' : ''}${t('puzzleDeviceCpu')}: ${puzzleEngineInfo.threads} ${t('puzzleThreadsUnit')}`}
+                        </span>
+                        {autoRunning && puzzleStats.speed > 0 && !selectedPuzzle.isTest && (() => {
+                          const [value, unit] = durationParts(Number(BigInt(selectedPuzzle.rangeSize)) / puzzleStats.speed);
+                          return (
+                            <span>{t('puzzleEtaFull', { time: `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${t(unit)}` })}</span>
+                          );
+                        })()}
+                      </>
                     )}
                   </div>
                 )}
@@ -2313,10 +2430,6 @@ function App() {
             setPuzzleStats({ checked: 0, startTime: null, speed: 0 });
             fetchPuzzleBalances();
           }
-        }}
-        onOpenCommunity={() => {
-          initializeAudio();
-          window.open('https://t.me/bitkeysapp', '_blank');
         }}
         onOpenInfo={() => {
           initializeAudio();

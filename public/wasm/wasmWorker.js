@@ -227,8 +227,9 @@ async function runPuzzleSearch(targetAddress, rangeStartHex, rangeEndHex, mode, 
     // сглаживаем, чтобы один случайный выброс не дёргал размер
     BATCH_SIZE = Math.round(Math.min(MAX_BATCH, Math.max(MIN_BATCH, (BATCH_SIZE + ideal) / 2)));
   };
-  const REPORT_INTERVAL = 1000;
+  const REPORT_INTERVAL = 500;
   let lastReportTime = Date.now();
+  let lastReportChecked = 0; // для «живой» скорости: считаем по окну с прошлого отчёта, а не среднюю с начала
 
   // Pad границы до 64 символов (puzzles.js хранит короткие hex)
   const startHex = rangeStartHex.padStart(64, '0');
@@ -290,8 +291,9 @@ async function runPuzzleSearch(targetAddress, rangeStartHex, rangeEndHex, mode, 
     // Отправляем статистику каждую секунду
     const now = Date.now();
     if (now - lastReportTime >= REPORT_INTERVAL) {
-      const elapsed = (now - puzzleSearchStats.startTime) / 1000;
-      const speed = elapsed > 0 ? Math.round(puzzleSearchStats.keysChecked / elapsed) : 0;
+      const windowSec = (now - lastReportTime) / 1000;
+      const speed = windowSec > 0 ? Math.round((puzzleSearchStats.keysChecked - lastReportChecked) / windowSec) : 0;
+      lastReportChecked = puzzleSearchStats.keysChecked;
 
       // Для sequential — посчитать % прогресса по этому воркеру
       let progress = null;

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Send, HelpCircle, History, Github } from 'lucide-react';
+import { HelpCircle, History, Github } from 'lucide-react';
 import './Style.css';
 import LanguageSwitcher from '../components/LanguageSwitcher';
 import SoundToggle from '../components/SoundToggle';
@@ -15,10 +15,6 @@ function Community(props) {
                     <div className="brand-mark">B</div>
                     <div className="brand-name">Bitkee<span> · keys explorer</span></div>
                 </div>
-                <a className="menu-item community-link" href="https://t.me/bitkeysapp" target="_blank" rel="noopener noreferrer">
-                    <Send size={14} className="menu-icon" />
-                    <span className="menu-text">{t('community')}</span>
-                </a>
                 <button
                     className="menu-item about-btn"
                     onClick={() => {
@@ -43,7 +39,7 @@ function Community(props) {
                 </button>
                 <a
                     className="menu-item github-link"
-                    href="https://github.com/IlgizIlgiz/bitkee"
+                    href="https://github.com/mycopok/bitkee"
                     target="_blank"
                     rel="noopener noreferrer"
                     aria-label="GitHub"

@@ -1,9 +1,9 @@
 import React from 'react';
-import { FileText, Puzzle, Send, Info, BookOpen, Github } from 'lucide-react';
+import { FileText, Puzzle, Info, BookOpen, Github } from 'lucide-react';
 import { useTranslation } from '../hooks/useTranslation';
 import './BottomNav.css';
 
-function BottomNav({ puzzleMode, onSwitchToPages, onSwitchToPuzzle, onOpenCommunity, onOpenInfo, onOpenHistory }) {
+function BottomNav({ puzzleMode, onSwitchToPages, onSwitchToPuzzle, onOpenInfo, onOpenHistory }) {
     const { t } = useTranslation();
 
     return (
@@ -22,15 +22,6 @@ function BottomNav({ puzzleMode, onSwitchToPages, onSwitchToPuzzle, onOpenCommun
                 <Puzzle size={20} />
                 <span>{t('puzzleMode')}</span>
             </button>
-            <a
-                className="bottom-nav-item"
-                href="https://t.me/bitkeysapp"
-                target="_blank"
-                rel="noopener noreferrer"
-            >
-                <Send size={20} />
-                <span>{t('community')}</span>
-            </a>
             <button className="bottom-nav-item" onClick={onOpenInfo}>
                 <Info size={20} />
                 <span>{t('about')}</span>
@@ -41,7 +32,7 @@ function BottomNav({ puzzleMode, onSwitchToPages, onSwitchToPuzzle, onOpenCommun
             </button>
             <a
                 className="bottom-nav-item"
-                href="https://github.com/IlgizIlgiz/bitkee"
+                href="https://github.com/mycopok/bitkee"
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-label="GitHub"

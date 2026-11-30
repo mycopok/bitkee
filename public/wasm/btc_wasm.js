@@ -57,6 +57,27 @@ let wasm_bindgen = (function(exports) {
     exports.check_keys_batch = check_keys_batch;
 
     /**
+     * Points `(start + j*stride) * G` for `j = 0..count` in the WebGPU shader's layout
+     * (128 bytes per point: x then y, each 16 little-endian u32 limbs of 16 bits).
+     * Returns an empty array on invalid input.
+     * @param {string} start_key_hex
+     * @param {number} stride
+     * @param {number} count
+     * @returns {Uint8Array}
+     */
+    function gen_points(start_key_hex, stride, count) {
+        const val2 = +stride;
+        const val3 = +count;
+        const ptr0 = passStringToWasm0(start_key_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.gen_points(ptr0, len0, val2, val3);
+        var v4 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v4;
+    }
+    exports.gen_points = gen_points;
+
+    /**
      * Generate a single address from a hex private key.
      * Used by the normal address-generation worker path (manual/auto modes).
      * @param {string} private_key_hex
@@ -87,6 +108,28 @@ let wasm_bindgen = (function(exports) {
         wasm.init();
     }
     exports.init = init;
+
+    /**
+     * hash160 (40 hex chars) of the compressed public key of a private key, or "invalid_key".
+     * Used by the GPU engine to build self-test targets.
+     * @param {string} private_key_hex
+     * @returns {string}
+     */
+    function key_hash160(private_key_hex) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ptr0 = passStringToWasm0(private_key_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.key_hash160(ptr0, len0);
+            deferred2_0 = ret[0];
+            deferred2_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    exports.key_hash160 = key_hash160;
     function __wbg_get_imports() {
         const import0 = {
             __proto__: null,
@@ -128,6 +171,11 @@ let wasm_bindgen = (function(exports) {
             __proto__: null,
             "./btc_wasm_bg.js": import0,
         };
+    }
+
+    function getArrayU8FromWasm0(ptr, len) {
+        ptr = ptr >>> 0;
+        return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
     }
 
     let cachedDataViewMemory0 = null;

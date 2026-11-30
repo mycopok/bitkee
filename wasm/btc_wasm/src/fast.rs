@@ -15,7 +15,7 @@ use k256::elliptic_curve::sec1::ToEncodedPoint;
 use k256::{FieldBytes, FieldElement, ProjectivePoint, SecretKey};
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Number of precomputed multiples `1G..=TABLE_SIZE*G`, and the inversion batch size.
 pub const TABLE_SIZE: usize = 1024;
@@ -61,19 +61,24 @@ pub fn point_from_key(key: &[u8; 32]) -> Option<Pt> {
     pt_from_uncompressed(ep.as_bytes())
 }
 
+/// `out[i] = (i+1) * step` for `i = 0..n`.
+fn multiples_of(step: ProjectivePoint, n: usize) -> Option<Vec<Pt>> {
+    let mut v = Vec::with_capacity(n);
+    let mut acc = step;
+    for _ in 0..n {
+        let ep = acc.to_affine().to_encoded_point(false);
+        v.push(pt_from_uncompressed(ep.as_bytes())?);
+        acc += step;
+    }
+    Some(v)
+}
+
 static TABLE: OnceLock<Vec<Pt>> = OnceLock::new();
 
 /// `table()[i] = (i+1)*G`.
 fn table() -> &'static [Pt] {
     TABLE.get_or_init(|| {
-        let mut v = Vec::with_capacity(TABLE_SIZE);
-        let mut acc = ProjectivePoint::GENERATOR;
-        for _ in 0..TABLE_SIZE {
-            let ep = acc.to_affine().to_encoded_point(false);
-            v.push(pt_from_uncompressed(ep.as_bytes()).expect("iG is never the identity"));
-            acc += ProjectivePoint::GENERATOR;
-        }
-        v
+        multiples_of(ProjectivePoint::GENERATOR, TABLE_SIZE).expect("iG is never the identity")
     })
 }
 
@@ -94,19 +99,23 @@ fn hash160(data: &[u8]) -> [u8; 20] {
     out
 }
 
-/// Compute `P + iG` for `i = 1..=n` and call `visit(i, compressed_pubkey)` for each
-/// (in descending `i`). Returns the last point `P + nG`, or None when the batch is
-/// degenerate (some `x(iG) == x(P)`, i.e. P = +-iG) and must be handled the slow way.
+/// Compute `P + t[i-1]` for `i = 1..=t.len()` and call `visit(i, x, y)` for each (in
+/// descending `i`, coordinates normalized). Returns the last point `P + t[n-1]`, or None
+/// when the batch is degenerate (some `x(t[i]) == x(P)`, i.e. P = +-t[i]) and must be
+/// handled the slow way.
 ///
 /// Field magnitudes (k256 lazy reduction, mul/square inputs must be <= 8):
 /// normalized values are 1, `negate(m)` gives m+1, addition sums, mul/square give 1.
 fn add_batch(
     p: &Pt,
-    n: usize,
+    t: &[Pt],
     prefix: &mut Vec<FieldElement>,
-    mut visit: impl FnMut(usize, &[u8; 33]),
+    mut visit: impl FnMut(usize, &FieldElement, &FieldElement),
 ) -> Option<Pt> {
-    let t = &table()[..n];
+    let n = t.len();
+    if n == 0 {
+        return Some(*p);
+    }
     let neg_px = p.x.negate(1); // magnitude 2
     let neg_py = p.y.negate(1); // magnitude 2
 
@@ -138,7 +147,7 @@ fn add_batch(
 
         let x3n = x3.normalize();
         let y3n = y3.normalize();
-        visit(i + 1, &compressed(&x3n, &y3n));
+        visit(i + 1, &x3n, &y3n);
 
         if i == n - 1 {
             last = Some(Pt { x: x3n, y: y3n });
@@ -226,8 +235,8 @@ pub fn search(target: &[u8; 20], start: &[u8; 32], end: &[u8; 32], iterations: u
         let n = remaining.min(TABLE_SIZE as u64) as usize;
         let mut hit: Option<usize> = None;
 
-        let next = add_batch(&p, n, &mut prefix, |i, pk| {
-            if hash160(pk) == *target {
+        let next = add_batch(&p, &table()[..n], &mut prefix, |i, x, y| {
+            if hash160(&compressed(x, y)) == *target {
                 hit = Some(i);
             }
         });
@@ -270,6 +279,97 @@ pub fn search(target: &[u8; 20], start: &[u8; 32], end: &[u8; 32], iterations: u
         add_u64(&mut next_key, 1);
     }
     Some(Outcome { found: None, checked, next_key, done })
+}
+
+// ── point generation for the GPU engine ──
+
+/// hash160 of the compressed public key of `key`. None for an invalid key.
+pub fn key_hash160(key: &[u8; 32]) -> Option<[u8; 20]> {
+    let p = point_from_key(key)?;
+    Some(hash160(&compressed(&p.x, &p.y)))
+}
+
+/// One coordinate as 16 little-endian limbs of 16 bits, each stored in a little-endian u32.
+/// This is the field-element layout of the WebGPU shader.
+fn push_limbs(out: &mut Vec<u8>, fe: &FieldElement) {
+    let b = fe.to_bytes(); // big-endian, normalized
+    for i in 0..16 {
+        out.push(b[31 - 2 * i]);
+        out.push(b[30 - 2 * i]);
+        out.push(0);
+        out.push(0);
+    }
+}
+
+fn push_point(out: &mut Vec<u8>, p: &Pt) {
+    push_limbs(out, &p.x);
+    push_limbs(out, &p.y);
+}
+
+/// Bytes per point produced by `gen_points`: x and y, 16 u32 limbs each.
+pub const POINT_BYTES: usize = 128;
+
+static STRIDE_TABLE: Mutex<Option<(u32, Vec<Pt>)>> = Mutex::new(None);
+
+/// Points `(start + j*stride) * G` for `j = 0..count`, serialized for the shader.
+/// None on invalid input (zero stride/count, or a key outside the valid range).
+pub fn gen_points(start: &[u8; 32], stride: u32, count: u32) -> Option<Vec<u8>> {
+    if stride == 0 || count == 0 {
+        return None;
+    }
+    // the last key must be valid too (and the addition must not wrap)
+    let mut last_key = *start;
+    add_u64(&mut last_key, (count as u64 - 1) * stride as u64);
+    if last_key < *start {
+        return None;
+    }
+    point_from_key(&last_key)?;
+
+    let mut guard = STRIDE_TABLE.lock().ok()?;
+    if guard.as_ref().map(|(s, _)| *s) != Some(stride) {
+        let mut sk = [0u8; 32];
+        sk[28..].copy_from_slice(&stride.to_be_bytes());
+        let step = SecretKey::from_slice(&sk).ok()?.public_key().to_projective();
+        *guard = Some((stride, multiples_of(step, TABLE_SIZE)?));
+    }
+    let tab = &guard.as_ref()?.1;
+
+    let count = count as usize;
+    let mut out = Vec::with_capacity(count * POINT_BYTES);
+    let mut k = *start;
+    let mut p = point_from_key(&k)?;
+    push_point(&mut out, &p);
+    let mut produced = 1usize;
+    let mut prefix: Vec<FieldElement> = Vec::with_capacity(TABLE_SIZE);
+    let mut block: Vec<Pt> = Vec::with_capacity(TABLE_SIZE);
+
+    while produced < count {
+        let n = (count - produced).min(TABLE_SIZE);
+        block.clear();
+        block.resize(n, p);
+        let next = add_batch(&p, &tab[..n], &mut prefix, |i, x, y| {
+            block[i - 1] = Pt { x: *x, y: *y };
+        });
+        let next = match next {
+            Some(pt) => pt,
+            None => {
+                // base point collides with a table entry: derive this block the slow way
+                for i in 1..=n {
+                    let mut ki = k;
+                    add_u64(&mut ki, i as u64 * stride as u64);
+                    block[i - 1] = point_from_key(&ki)?;
+                }
+                block[n - 1]
+            }
+        };
+        for pt in &block {
+            push_point(&mut out, pt);
+        }
+        add_u64(&mut k, n as u64 * stride as u64);
+        p = next;
+        produced += n;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -321,8 +421,8 @@ mod tests {
             for n in [1usize, 2, 7, TABLE_SIZE - 1, TABLE_SIZE] {
                 let p = point_from_key(&key(s)).unwrap();
                 let mut seen = vec![false; n + 1];
-                let last = add_batch(&p, n, &mut prefix, |i, pk| {
-                    assert_eq!(pk.to_vec(), ref_compressed(&key(s + i as u128)), "start={:x} n={} i={}", s, n, i);
+                let last = add_batch(&p, &table()[..n], &mut prefix, |i, x, y| {
+                    assert_eq!(compressed(x, y).to_vec(), ref_compressed(&key(s + i as u128)), "start={:x} n={} i={}", s, n, i);
                     seen[i] = true;
                 })
                 .expect("non-degenerate batch");
@@ -338,7 +438,7 @@ mod tests {
         // P = 5G collides with table entry 5G (that addition would be a doubling).
         let p = point_from_key(&key(5)).unwrap();
         let mut prefix = Vec::new();
-        assert!(add_batch(&p, 16, &mut prefix, |_, _| {}).is_none());
+        assert!(add_batch(&p, &table()[..16], &mut prefix, |_, _, _| {}).is_none());
     }
 
     /// Every key in a range must be findable, whatever the batch budget is.
@@ -444,6 +544,63 @@ mod tests {
         let target = address_to_hash160("187NV15KwFeijFa4EHCXyTFJA9Hvdjo4y8").unwrap();
         let out = search(&target, &key(0x10000), &key(0x1ffff), u32::MAX).unwrap();
         assert_eq!(out.found, Some(key(0x1abcd)));
+    }
+
+    /// Decode one serialized coordinate back to 32 big-endian bytes.
+    fn limbs_to_be(chunk: &[u8]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..16 {
+            assert_eq!(&chunk[4 * i + 2..4 * i + 4], &[0, 0], "limb must fit 16 bits");
+            out[31 - 2 * i] = chunk[4 * i];
+            out[30 - 2 * i] = chunk[4 * i + 1];
+        }
+        out
+    }
+
+    #[test]
+    fn gen_points_matches_k256() {
+        // (start, stride, count): tiny keys hit the degenerate path, counts cross TABLE_SIZE
+        let cases: [(u128, u32, u32); 6] = [
+            (1, 1, 300),
+            (1, 255, 2100),
+            (255, 255, 1500),
+            (0x10000, 255, 1030),
+            (0x40_0000_0000_0000_0000 - 1, 255, 2500),
+            (0x5a_1234_5678_9abc_def0, 63, 1025),
+        ];
+        for (start, stride, count) in cases {
+            let out = gen_points(&key(start), stride, count).expect("valid input");
+            assert_eq!(out.len(), count as usize * POINT_BYTES);
+            for j in 0..count as usize {
+                let k = key(start + j as u128 * stride as u128);
+                let sk = SecretKey::from_slice(&k).unwrap();
+                let ep = sk.public_key().to_encoded_point(false);
+                let chunk = &out[j * POINT_BYTES..(j + 1) * POINT_BYTES];
+                assert_eq!(&limbs_to_be(&chunk[..64])[..], &ep.as_bytes()[1..33], "x start={:x} stride={} j={}", start, stride, j);
+                assert_eq!(&limbs_to_be(&chunk[64..])[..], &ep.as_bytes()[33..65], "y start={:x} stride={} j={}", start, stride, j);
+            }
+        }
+        // switching stride must rebuild the cached table
+        let a = gen_points(&key(1000), 7, 40).unwrap();
+        let b = gen_points(&key(1000), 9, 40).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a, gen_points(&key(1000), 7, 40).unwrap());
+    }
+
+    #[test]
+    fn gen_points_rejects_bad_input() {
+        assert!(gen_points(&key(0), 1, 10).is_none());
+        assert!(gen_points(&key(1), 0, 10).is_none());
+        assert!(gen_points(&key(1), 1, 0).is_none());
+        assert!(gen_points(&[0xffu8; 32], 1, 2).is_none());
+    }
+
+    #[test]
+    fn key_hash160_matches_known_vector() {
+        // hash160 of the compressed pubkey of key 1 (address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH)
+        let h = key_hash160(&key(1)).unwrap();
+        assert_eq!(h, address_to_hash160("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH").unwrap());
+        assert!(key_hash160(&key(0)).is_none());
     }
 
     #[test]

@@ -92,6 +92,26 @@ pub fn generate_single_address(private_key_hex: &str, compressed: bool) -> Strin
     }
 }
 
+/// hash160 (40 hex chars) of the compressed public key of a private key, or "invalid_key".
+/// Used by the GPU engine to build self-test targets.
+#[wasm_bindgen]
+pub fn key_hash160(private_key_hex: &str) -> String {
+    match hex_to_bytes(private_key_hex).and_then(|k| fast::key_hash160(&k)) {
+        Some(h) => bytes_to_hex(&h),
+        None => String::from("invalid_key"),
+    }
+}
+
+/// Points `(start + j*stride) * G` for `j = 0..count` in the WebGPU shader's layout
+/// (128 bytes per point: x then y, each 16 little-endian u32 limbs of 16 bits).
+/// Returns an empty array on invalid input.
+#[wasm_bindgen]
+pub fn gen_points(start_key_hex: &str, stride: u32, count: u32) -> Vec<u8> {
+    hex_to_bytes(start_key_hex)
+        .and_then(|k| fast::gen_points(&k, stride, count))
+        .unwrap_or_default()
+}
+
 const ERR_JSON: &str = r#"{"found":false,"error":"invalid_input","checked":0,"done":true}"#;
 const ERR_VERIFY_JSON: &str = r#"{"found":false,"error":"verify_failed","checked":0,"done":true}"#;
 

@@ -749,6 +749,26 @@ body {
   flex: 1;
 }
 
+.puzzle-stat-item .stat-value-live {
+  color: var(--accent-success-bright);
+}
+
+.puzzle-engine-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 16px;
+  padding-top: 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  text-align: left;
+}
+
+.puzzle-engine-error {
+  color: var(--accent-danger);
+}
+
 .puzzle-stat-item + .puzzle-stat-item {
   border-left: 1px solid var(--border-subtle);
 }
