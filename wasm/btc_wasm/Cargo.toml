@@ -1,6 +1,6 @@
 [package]
 name = "btc_wasm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["BitKee"]
 description = "Fast Bitcoin address generation via WebAssembly"
@@ -12,10 +12,11 @@ crate-type = ["cdylib", "rlib"]
 default = ["console_error_panic_hook"]
 
 [dependencies]
-wasm-bindgen = "0.2"
+wasm-bindgen = "=0.2.130"
 
-# Pure Rust crypto (no C dependencies - WASM compatible)
-k256 = { version = "0.13", features = ["ecdsa"] }
+# Pure Rust crypto (no C dependencies - WASM compatible).
+# expose-field: raw secp256k1 field arithmetic for the batch-inversion fast path (src/fast.rs).
+k256 = { version = "0.13", features = ["ecdsa", "expose-field"] }
 sha2 = "0.10"
 ripemd = "0.1"
 bs58 = "0.5"
@@ -28,9 +29,7 @@ console_error_panic_hook = { version = "0.1", optional = true }
 # comes from JS via crypto.getRandomValues); this entry exists purely to enable that feature.
 getrandom = { version = "0.2", features = ["js"] }
 
-# NOTE: serde/serde-wasm-bindgen/js-sys were removed — results are plain JSON strings and the
-# worker uses a minimal hand-written glue (no serde marshalling), so they're no longer needed.
-
 [profile.release]
 opt-level = 3
 lto = true
+codegen-units = 1

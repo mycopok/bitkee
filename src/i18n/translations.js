@@ -55,6 +55,7 @@ export const translations = {
     compressedAddress: "Compressed Wallet Address",
     privateKey: "Private Key",
     openExplorer: "Open in explorer",
+    puzzleWithdrawWarning: "Do not send a normal transaction from this address. Once it reaches the public mempool, the public key becomes visible and bots compute the private key within seconds, then replace your transaction with a higher fee. Withdraw with a single transaction sent straight to a miner, bypassing the mempool (for example MARA Slipstream). Do not paste this key anywhere and do not sign anything with it.",
     copy: "Copy",
 
     // Loading messages
@@ -273,6 +274,7 @@ export const translations = {
     compressedAddress: "Адрес кошелька Compressed",
     privateKey: "Приватный ключ",
     openExplorer: "Открыть в эксплорере",
+    puzzleWithdrawWarning: "Не отправляйте обычную транзакцию с этого адреса. Как только она попадёт в общий мемпул, публичный ключ станет виден, и боты за секунды вычислят приватный ключ и перебьют вашу транзакцию большей комиссией. Выводите одной транзакцией напрямую майнеру в обход мемпула (например, MARA Slipstream). Никуда не вставляйте этот ключ и ничего им не подписывайте.",
     copy: "Копировать",
 
     // Loading messages

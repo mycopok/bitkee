@@ -1431,6 +1431,26 @@ body {
   gap: 6px;
 }
 
+.found-warning {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-warning-glow);
+  border-radius: var(--radius-sm);
+  background: var(--accent-warning-soft);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.found-warning svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--accent-warning);
+}
+
 .found-address-label {
   font-size: 9px;
   font-weight: 500;

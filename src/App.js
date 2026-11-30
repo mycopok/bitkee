@@ -40,6 +40,7 @@ function App() {
   const [puzzleStats, setPuzzleStats] = useState({ checked: 0, startTime: null, speed: 0 });
   const [puzzleBalances, setPuzzleBalances] = useState({}); // Реальные балансы с API
   const [puzzleBalancesLoading, setPuzzleBalancesLoading] = useState(false); // Загрузка балансов
+  const [btcUsd, setBtcUsd] = useState(null); // Курс BTC/USD с blockchain.info (null = не загружен)
   const puzzleModeRef = useRef(false);
   const selectedPuzzleRef = useRef(selectedPuzzle);
   const puzzleBalancesRef = useRef(puzzleBalances);
@@ -339,6 +340,17 @@ function App() {
       }
       setPuzzleBalances(balances);
       console.log('Puzzle balances loaded:', balances);
+
+      // Курс для подписи в долларах (тот же хост, что и балансы)
+      try {
+        const ticker = await fetch('https://blockchain.info/ticker');
+        if (ticker.ok) {
+          const usd = (await ticker.json())?.USD?.last;
+          if (typeof usd === 'number' && usd > 0) setBtcUsd(usd);
+        }
+      } catch (e) {
+        console.warn('Failed to fetch BTC price:', e);
+      }
     } catch (error) {
       console.error('Failed to fetch puzzle balances:', error);
     } finally {
@@ -447,6 +459,17 @@ function App() {
 
 
 
+  // Равномерное случайное BigInt в [0, max) на криптографическом генераторе браузера.
+  // (Math.random() * Number(max) даёт только 53 случайных бита: младшие биты страницы всегда нули.)
+  const randomBigIntBelow = (max) => {
+    if (max <= 0n) return 0n;
+    const bytes = new Uint8Array(40); // 320 бит: смещение от взятия остатка пренебрежимо мало
+    crypto.getRandomValues(bytes);
+    let r = 0n;
+    for (const b of bytes) r = (r << 8n) | BigInt(b);
+    return r % max;
+  };
+
   // Функция генерации случайной страницы из всего диапазона
   const generateRandomPage = () => {
     // Вычисляем максимальный номер страницы
@@ -461,7 +484,7 @@ function App() {
     
     // 70% случаев - полностью случайная страница
     if (Math.random() < 0.7) {
-      randomPage = BigInt(Math.floor(Math.random() * Number(maxPageNumber))) + BigInt(1);
+      randomPage = randomBigIntBelow(maxPageNumber) + BigInt(1);
     } 
     // 20% случаев - стратегические страницы (близко к началу, середине, концу)
     else if (Math.random() < 0.9) {
@@ -473,7 +496,7 @@ function App() {
       const randomRange = strategicRanges[Math.floor(Math.random() * strategicRanges.length)];
       const minPage = randomRange[0];
       const maxPage = randomRange[1];
-      randomPage = minPage + BigInt(Math.floor(Math.random() * Number(maxPage - minPage + BigInt(1))));
+      randomPage = minPage + randomBigIntBelow(maxPage - minPage + BigInt(1));
     }
     // 10% случаев - страница в противоположной части диапазона
     else {
@@ -481,13 +504,13 @@ function App() {
         const midPage = maxPageNumber / BigInt(2);
         if (currentPageBigInt < midPage) {
           // Текущая страница в первой половине, генерируем во второй
-          randomPage = midPage + BigInt(Math.floor(Math.random() * Number(maxPageNumber - midPage))) + BigInt(1);
+          randomPage = midPage + randomBigIntBelow(maxPageNumber - midPage) + BigInt(1);
       } else {
           // Текущая страница во второй половине, генерируем в первой
-          randomPage = BigInt(Math.floor(Math.random() * Number(midPage))) + BigInt(1);
+          randomPage = randomBigIntBelow(midPage) + BigInt(1);
         }
       } else {
-        randomPage = BigInt(Math.floor(Math.random() * Number(maxPageNumber))) + BigInt(1);
+        randomPage = randomBigIntBelow(maxPageNumber) + BigInt(1);
       }
     }
     
@@ -705,6 +728,15 @@ function App() {
             return;
           }
 
+          // Worker aborted (invalid input / failed self-check): stop everything, don't spin silently
+          if (e.data.puzzleError) {
+            console.error(`Worker ${workerId} aborted:`, e.data.puzzleError);
+            stopPuzzleSearch();
+            puzzleModeRef.current = false;
+            setAutoRunning(false);
+            return;
+          }
+
           // Puzzle search result (found!)
           if (e.data.puzzleResult) {
             console.log(`Worker ${workerId} found the key!`);
@@ -783,10 +815,9 @@ function App() {
 
     if (!result.found) return;
 
+    // Приватный ключ в консоль НЕ пишем: он показывается только в окне находки и в Истории.
     console.log('🎉🎉🎉 PUZZLE SOLVED via WASM!');
     console.log('Target:', result.address_found);
-    console.log('Private Key WIF:', result.private_key_wif);
-    console.log('Private Key HEX:', result.private_key_hex);
     console.log('Keys checked:', result.keys_checked);
 
     // Останавливаем поиск
@@ -969,7 +1000,8 @@ function App() {
       puzzleModeRef.current = false;
       setPuzzleMode(false);
       setAutoRunning(false);
-      // Останавливаем puzzle поиск в воркере
+      // Останавливаем puzzle поиск во всех воркерах
+      stopPuzzleSearch();
       if (workerRef.current) {
         workerRef.current.postMessage({ puzzleStop: true });
       }
@@ -1032,7 +1064,7 @@ function App() {
       expectedEnd = Number((pageNumberBigInt - BigInt(1)) * BigInt(ADDRESSES_PER_BATCH) + BigInt(ADDRESSES_PER_BATCH));
     }
     
-    console.log('Page', pageNumberString, '-> Position:', position, '-> Private key:', privateKeyHex);
+    console.log('Page', pageNumberString, '-> Position:', position);
     console.log('Expected keys for page', pageNumberString, ':', expectedStart, 'to', expectedEnd);
     
     // Отладочная информация для тестового режима
@@ -1349,11 +1381,6 @@ function App() {
             // Отладочная информация для тестового режима
             if (testModeRef.current) {
               console.log('🧪 Test mode: Checking address:', address, 'Balance:', final_balance, 'Received:', total_received);
-            }
-            // Существующая подмена для тестового адреса (только если не в тестовом режиме)
-            else if (address === '12r67zedaTdQ37FVj42thJu2tnPkwtje1X') {
-              final_balance = 12345;
-              total_received = 12345;
             }
             
             return {
@@ -1798,7 +1825,8 @@ function App() {
                 onClick={() => {
                   if (puzzleMode) {
                     initializeAudio();
-                    // Останавливаем puzzle mode
+                    // Останавливаем puzzle mode (и воркеры поиска, иначе они продолжают грузить CPU)
+                    stopPuzzleSearch();
                     puzzleModeRef.current = false;
                     setPuzzleMode(false);
                     setAutoRunning(false);
@@ -1906,9 +1934,11 @@ function App() {
                             ? `${puzzleBalances[selectedPuzzle.id].toFixed(8)} BTC`
                             : `~${selectedPuzzle.reward} BTC`}
                         </span>
-                        <span className="puzzle-reward-usd">
-                          ≈ ${Math.round((puzzleBalances[selectedPuzzle.id] || selectedPuzzle.reward) * 95000).toLocaleString()}
-                        </span>
+                        {btcUsd && (
+                          <span className="puzzle-reward-usd">
+                            ≈ ${Math.round((puzzleBalances[selectedPuzzle.id] || selectedPuzzle.reward) * btcUsd).toLocaleString()}
+                          </span>
+                        )}
                       </>
                     )}
                   </div>
@@ -2240,6 +2270,14 @@ function App() {
                   </button>
                 </div>
               </div>
+
+              {/* Находка пазла: предупреждение о перехвате приза при обычной отправке */}
+              {balancesResult[0]?.privateKeyHex && (
+                <div className="found-warning">
+                  <AlertTriangle size={16} />
+                  <span>{t('puzzleWithdrawWarning')}</span>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -2250,6 +2288,7 @@ function App() {
         onSwitchToPages={() => {
           if (puzzleMode) {
             initializeAudio();
+            stopPuzzleSearch();
             puzzleModeRef.current = false;
             setPuzzleMode(false);
             setAutoRunning(false);

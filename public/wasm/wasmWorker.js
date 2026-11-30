@@ -213,8 +213,20 @@ async function runPuzzleSearch(targetAddress, rangeStartHex, rangeEndHex, mode, 
   puzzleThrottleMs = typeof throttleMs === 'number' ? throttleMs : 0;
 
   // Один батч проверяется атомарно внутри WASM, поэтому stop срабатывает между батчами.
-  // Держим батч умеренным (~сотни мс макс) ради отзывчивости stop/throttle.
-  const BATCH_SIZE = batchSize && batchSize > 0 ? batchSize : 1000;
+  // Размер батча адаптивный: подгоняем его так, чтобы один вызов WASM занимал SLICE_MS.
+  // Без пауз (turbo) берём длинный слайс, с паузами короткий, чтобы пауза реально снижала нагрузку.
+  const MIN_BATCH = 1024;
+  const MAX_BATCH = 1 << 22;
+  let BATCH_SIZE = batchSize && batchSize > 0 ? batchSize : 4096;
+  const adaptBatch = (elapsedMs, checkedNow) => {
+    if (batchSize && batchSize > 0) return; // размер задан явно, не трогаем
+    if (checkedNow < BATCH_SIZE) return;    // батч упёрся в конец диапазона, замер нерепрезентативен
+    const sliceMs = puzzleThrottleMs > 0 ? 20 : 100;
+    const perKey = Math.max(elapsedMs, 0.05) / checkedNow;
+    const ideal = sliceMs / perKey;
+    // сглаживаем, чтобы один случайный выброс не дёргал размер
+    BATCH_SIZE = Math.round(Math.min(MAX_BATCH, Math.max(MIN_BATCH, (BATCH_SIZE + ideal) / 2)));
+  };
   const REPORT_INTERVAL = 1000;
   let lastReportTime = Date.now();
 
@@ -244,11 +256,19 @@ async function runPuzzleSearch(targetAddress, rangeStartHex, rangeEndHex, mode, 
     self.postMessage({ puzzleResult: puzzleSearchStats.result });
   };
 
+  const failSearch = (error) => {
+    puzzleSearchRunning = false;
+    console.error('[WASM] Puzzle search aborted:', error);
+    self.postMessage({ puzzleError: error });
+  };
+
   while (puzzleSearchRunning && !puzzleSearchStats.found && !sequentialDone) {
     let res;
+    const t0 = performance.now();
     if (mode === 'sequential') {
       // Проверяем BATCH_SIZE последовательных ключей от текущей позиции, не выходя за endHex.
       res = checkKeysBatch(targetAddress, currentKey, endHex, BATCH_SIZE);
+      if (res.error) { failSearch(res.error); return; }
       puzzleSearchStats.keysChecked += res.checked;
       if (res.found) { emitFound(res); return; }
       currentKey = res.next_key;
@@ -261,9 +281,11 @@ async function runPuzzleSearch(targetAddress, rangeStartHex, rangeEndHex, mode, 
       if (segEndBig > endBig) segEndBig = endBig;
       const segEnd = segEndBig.toString(16).padStart(64, '0');
       res = checkKeysBatch(targetAddress, segStart, segEnd, BATCH_SIZE);
+      if (res.error) { failSearch(res.error); return; }
       puzzleSearchStats.keysChecked += res.checked;
       if (res.found) { emitFound(res); return; }
     }
+    adaptBatch(performance.now() - t0, res.checked);
 
     // Отправляем статистику каждую секунду
     const now = Date.now();

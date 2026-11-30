@@ -1,3 +1,5 @@
+mod fast;
+
 use wasm_bindgen::prelude::*;
 use k256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use sha2::{Sha256, Digest};
@@ -32,7 +34,7 @@ fn pubkey_hash_to_address(hash: &[u8; 20]) -> String {
     bs58::encode(payload).into_string()
 }
 
-/// Generate Bitcoin address from private key bytes
+/// Generate Bitcoin address from private key bytes (one full scalar multiplication).
 fn generate_address(private_key_bytes: &[u8; 32], compressed: bool) -> String {
     let secret_key = match SecretKey::from_slice(private_key_bytes) {
         Ok(sk) => sk,
@@ -47,25 +49,9 @@ fn generate_address(private_key_bytes: &[u8; 32], compressed: bool) -> String {
     pubkey_hash_to_address(&pubkey_hash)
 }
 
-/// Compute BOTH the compressed and uncompressed P2PKH addresses for a private key,
-/// deriving the public-key point only ONCE. The point multiplication dominates cost, so
-/// sharing it across both encodings roughly halves the per-key work vs calling
-/// `generate_address` twice. Returns None for an invalid key (out of curve order).
-fn generate_addresses_both(private_key_bytes: &[u8; 32]) -> Option<(String, String)> {
-    let secret_key = SecretKey::from_slice(private_key_bytes).ok()?;
-    let public_key = secret_key.public_key(); // single scalar*point multiplication
-
-    let comp = public_key.to_encoded_point(true);
-    let uncomp = public_key.to_encoded_point(false);
-
-    let comp_addr = pubkey_hash_to_address(&hash160(comp.as_bytes()));
-    let uncomp_addr = pubkey_hash_to_address(&hash160(uncomp.as_bytes()));
-    Some((comp_addr, uncomp_addr))
-}
-
 /// Parse hex string to bytes
 fn hex_to_bytes(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.is_ascii() {
         return None;
     }
 
@@ -79,26 +65,6 @@ fn hex_to_bytes(hex: &str) -> Option<[u8; 32]> {
 /// Bytes to hex string
 fn bytes_to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
-/// Add a value to a 256-bit big-endian key, in place (wrapping at 2^256)
-fn add_to_key(key: &mut [u8; 32], value: u64) {
-    let mut carry = value as u128;
-    for i in (0..32).rev() {
-        let sum = key[i] as u128 + (carry & 0xff);
-        key[i] = (sum & 0xff) as u8;
-        carry = (carry >> 8) + (sum >> 8);
-    }
-}
-
-/// Compare two 256-bit big-endian numbers
-fn cmp_be(a: &[u8; 32], b: &[u8; 32]) -> core::cmp::Ordering {
-    for i in 0..32 {
-        if a[i] != b[i] {
-            return a[i].cmp(&b[i]);
-        }
-    }
-    core::cmp::Ordering::Equal
 }
 
 /// Convert private key to WIF format
@@ -116,24 +82,6 @@ fn private_key_to_wif(key: &[u8; 32], compressed: bool) -> String {
     bs58::encode(payload).into_string()
 }
 
-/// Get the compressed public key bytes (33 bytes) as a hex string.
-/// Used by the GPU-accelerated path: CPU does secp256k1, GPU does hash160.
-#[wasm_bindgen]
-pub fn pubkey_from_private_key(private_key_hex: &str) -> String {
-    match hex_to_bytes(private_key_hex) {
-        Some(key) => {
-            let sk = match k256::SecretKey::from_slice(&key) {
-                Ok(sk) => sk,
-                Err(_) => return String::from("invalid_key"),
-            };
-            let pubkey = sk.public_key();
-            let encoded = pubkey.to_encoded_point(true); // compressed = 33 bytes
-            bytes_to_hex(encoded.as_bytes())
-        }
-        None => String::from("invalid_key"),
-    }
-}
-
 /// Generate a single address from a hex private key.
 /// Used by the normal address-generation worker path (manual/auto modes).
 #[wasm_bindgen]
@@ -145,21 +93,21 @@ pub fn generate_single_address(private_key_hex: &str, compressed: bool) -> Strin
 }
 
 const ERR_JSON: &str = r#"{"found":false,"error":"invalid_input","checked":0,"done":true}"#;
+const ERR_VERIFY_JSON: &str = r#"{"found":false,"error":"verify_failed","checked":0,"done":true}"#;
 
 /// Check a batch of CONSECUTIVE keys starting at `start_key_hex`, for up to
-/// `iterations` keys or until `end_key_hex` (inclusive) — whichever comes first.
+/// `iterations` keys or until `end_key_hex` (inclusive), whichever comes first.
 ///
-/// One call replaces what used to be `iterations` separate JS→WASM string round-trips
-/// (`generate_single_address` per key). The whole inner loop now runs inside WASM.
+/// The scan runs on the fast path in `fast.rs` (incremental point addition with batch
+/// inversion). Only the COMPRESSED P2PKH form is matched: every Bitcoin Puzzle address is
+/// compressed. A hit is re-derived through the slow k256 path before it is reported.
 ///
 /// Covers both puzzle-search modes:
 ///  - sequential: the worker passes its current position as `start_key_hex`.
-///  - random:     the worker passes a random segment start (from `crypto.getRandomValues`
-///                via the existing, correct JS `generateRandomKeyInRange`), so no RNG is
-///                needed inside Rust at all.
+///  - random:     the worker passes a random segment start (from `crypto.getRandomValues`),
+///                so no RNG is needed inside Rust at all.
 ///
-/// Returns a JSON string (kept as `String` so the worker's minimal hand-written glue
-/// works without serde marshalling):
+/// Returns a JSON string:
 ///   found: {"found":true,"key":"<hex>","wif":"<wif>","address":"<addr>","checked":N,"done":false}
 ///   miss:  {"found":false,"key":null,"wif":null,"address":null,"checked":N,"next_key":"<hex>","done":bool}
 ///   error: {"found":false,"error":"invalid_input","checked":0,"done":true}
@@ -178,64 +126,38 @@ pub fn check_keys_batch(
         Some(k) => k,
         None => return String::from(ERR_JSON),
     };
+    let target = match fast::address_to_hash160(target_address) {
+        Some(h) => h,
+        None => return String::from(ERR_JSON),
+    };
 
-    let mut current = start;
-    let mut checked: u32 = 0;
+    let out = match fast::search(&target, &start, &end, iterations) {
+        Some(o) => o,
+        None => return String::from(ERR_JSON),
+    };
 
-    while checked < iterations {
-        // Past the end of the range — nothing more to check here.
-        if cmp_be(&current, &end) == core::cmp::Ordering::Greater {
-            return format!(
-                r#"{{"found":false,"key":null,"wif":null,"address":null,"checked":{},"next_key":"{}","done":true}}"#,
-                checked,
-                bytes_to_hex(&current)
-            );
-        }
-
-        // Derive both address forms from a single point multiplication.
-        // (None = key out of curve order — can't match any target, just skip it.)
-        if let Some((addr_compressed, addr_uncompressed)) = generate_addresses_both(&current) {
-            // Most puzzle addresses are compressed — check that variant first.
-            if addr_compressed == target_address {
-                return format!(
-                    r#"{{"found":true,"key":"{}","wif":"{}","address":"{}","checked":{},"done":false}}"#,
-                    bytes_to_hex(&current),
-                    private_key_to_wif(&current, true),
-                    addr_compressed,
-                    checked + 1
-                );
+    match out.found {
+        Some(key) => {
+            // Independent confirmation through the slow path: never report an unverified hit.
+            let address = generate_address(&key, true);
+            if address != target_address {
+                return String::from(ERR_VERIFY_JSON);
             }
-            if addr_uncompressed == target_address {
-                return format!(
-                    r#"{{"found":true,"key":"{}","wif":"{}","address":"{}","checked":{},"done":false}}"#,
-                    bytes_to_hex(&current),
-                    private_key_to_wif(&current, false),
-                    addr_uncompressed,
-                    checked + 1
-                );
-            }
+            format!(
+                r#"{{"found":true,"key":"{}","wif":"{}","address":"{}","checked":{},"done":false}}"#,
+                bytes_to_hex(&key),
+                private_key_to_wif(&key, true),
+                address,
+                out.checked
+            )
         }
-
-        checked += 1;
-
-        // Reached the inclusive end exactly — range fully scanned.
-        if cmp_be(&current, &end) == core::cmp::Ordering::Equal {
-            return format!(
-                r#"{{"found":false,"key":null,"wif":null,"address":null,"checked":{},"next_key":"{}","done":true}}"#,
-                checked,
-                bytes_to_hex(&end)
-            );
-        }
-
-        add_to_key(&mut current, 1);
+        None => format!(
+            r#"{{"found":false,"key":null,"wif":null,"address":null,"checked":{},"next_key":"{}","done":{}}}"#,
+            out.checked,
+            bytes_to_hex(&out.next_key),
+            out.done
+        ),
     }
-
-    // Batch budget exhausted before reaching the end — report where to resume.
-    format!(
-        r#"{{"found":false,"key":null,"wif":null,"address":null,"checked":{},"next_key":"{}","done":false}}"#,
-        checked,
-        bytes_to_hex(&current)
-    )
 }
 
 #[cfg(test)]
@@ -260,22 +182,10 @@ mod tests {
     }
 
     #[test]
-    fn test_add_to_key_carry() {
-        let mut key = hexkey("00000000000000000000000000000000000000000000000000000000000000ff");
-        add_to_key(&mut key, 1);
-        assert_eq!(
-            bytes_to_hex(&key),
-            "0000000000000000000000000000000000000000000000000000000000000100"
-        );
-    }
-
-    #[test]
-    fn test_cmp_be() {
-        let a = hexkey("0000000000000000000000000000000000000000000000000000000000000005");
-        let b = hexkey(K0A);
-        assert_eq!(cmp_be(&a, &b), core::cmp::Ordering::Less);
-        assert_eq!(cmp_be(&b, &a), core::cmp::Ordering::Greater);
-        assert_eq!(cmp_be(&a, &a), core::cmp::Ordering::Equal);
+    fn test_hex_rejects_garbage() {
+        assert!(hex_to_bytes("xyz").is_none());
+        assert!(hex_to_bytes(&"zz".repeat(32)).is_none());
+        assert!(hex_to_bytes(&"é".repeat(32)).is_none()); // 64 bytes, not ASCII
     }
 
     #[test]
@@ -323,11 +233,25 @@ mod tests {
     }
 
     #[test]
-    fn test_pubkey_from_private_key() {
-        // Private key = 1 → compressed pubkey = 02 || G.x (canonical generator)
-        let pk = pubkey_from_private_key(K01);
-        assert_eq!(pk, "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
-        // Invalid key returns error marker
-        assert_eq!(pubkey_from_private_key("xyz"), "invalid_key");
+    fn test_batch_invalid_input() {
+        // bad checksum in the target address
+        let json = check_keys_batch("1BitcoinEaterAddressDontSendf59kuF", K01, K0A, 3);
+        assert!(json.contains(r#""error":"invalid_input""#), "json={}", json);
+        // key 0 is not a valid private key
+        let zero = "0".repeat(64);
+        let json = check_keys_batch("1BitcoinEaterAddressDontSendf59kuE", &zero, K0A, 3);
+        assert!(json.contains(r#""error":"invalid_input""#), "json={}", json);
+    }
+
+    #[test]
+    fn test_test_puzzle_found_with_wif() {
+        // The app's built-in Test Puzzle: key 0x1abcd in [0x10000..0x1ffff].
+        let start = format!("{:0>64}", "10000");
+        let end = format!("{:0>64}", "1ffff");
+        let json = check_keys_batch("187NV15KwFeijFa4EHCXyTFJA9Hvdjo4y8", &start, &end, 100_000);
+        assert!(json.contains(r#""found":true"#), "json={}", json);
+        assert!(json.contains(&format!(r#""key":"{:0>64}""#, "1abcd")), "json={}", json);
+        let wif = private_key_to_wif(&hexkey(&format!("{:0>64}", "1abcd")), true);
+        assert!(json.contains(&wif), "json={}", json);
     }
 }
