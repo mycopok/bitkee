@@ -16,6 +16,7 @@ import { generatePrivateKeyFromPosition } from './utils/bitcoin';
 import { MAX_PRIVATE_KEY } from './constants/bitcoin.js';
 import { ADDRESSES_PER_BATCH } from './constants/bitcoin';
 import { createAddressWorker } from './utils/workerFactory';
+import { probeNativeEngine, createNativeGpuWorker } from './utils/nativeEngine';
 import { BITCOIN_PUZZLES, DEFAULT_PUZZLE_ID, getPuzzleById, getUnsolvedPuzzles } from './data/puzzles';
 
 // Локализация
@@ -88,7 +89,7 @@ function App() {
   });
   const [puzzlePauseWhenHidden, setPuzzlePauseWhenHidden] = useState(() => {
     const stored = localStorage.getItem('puzzlePauseWhenHidden');
-    return stored === null ? true : stored === 'true';
+    return stored === null ? false : stored === 'true';
   });
   const [puzzleSearchMode, setPuzzleSearchMode] = useState(() => {
     const stored = localStorage.getItem('puzzleSearchMode');
@@ -99,12 +100,22 @@ function App() {
     return isFinite(stored) && stored >= 0 && stored <= 100 ? stored : 0;
   });
   const [puzzleSequentialProgress, setPuzzleSequentialProgress] = useState(0); // 0..100, среднее по воркерам
-  // Устройство поиска: процессор (WASM-воркеры) или видеокарта (WebGPU)
-  const PUZZLE_GPU_AVAILABLE = typeof navigator !== 'undefined' && !!navigator.gpu;
+  // Устройство поиска: процессор (WASM-воркеры в браузере) или видеокарта.
+  // Видеокарта считает в нативном движке OpenCL, который запускает локальный сервер (start.bat);
+  // браузер только управляет им. Если движок не установлен, запасной вариант: WebGPU в браузере.
+  const [nativeEngine, setNativeEngine] = useState(null); // { token, device } когда нативный движок доступен
+  const nativeEngineRef = useRef(null);
+  useEffect(() => {
+    let alive = true;
+    probeNativeEngine().then((info) => { if (alive) { nativeEngineRef.current = info; setNativeEngine(info); } });
+    return () => { alive = false; };
+  }, []);
+  const PUZZLE_WEBGPU_AVAILABLE = typeof navigator !== 'undefined' && !!navigator.gpu;
+  const PUZZLE_GPU_AVAILABLE = PUZZLE_WEBGPU_AVAILABLE || !!nativeEngine;
   const PUZZLE_GPU_MIN_BITS = 41; // на меньших диапазонах базовая точка может совпасть с таблицей: считаем на CPU
   const [puzzleDevice, setPuzzleDevice] = useState(() => {
     const stored = localStorage.getItem('puzzleDevice');
-    return stored === 'gpu' && PUZZLE_GPU_AVAILABLE ? 'gpu' : 'cpu';
+    return stored === 'gpu' ? 'gpu' : 'cpu'; // доступность видеокарты проверяется при старте поиска
   });
   const puzzleDeviceRef = useRef(puzzleDevice);
   useEffect(() => { puzzleDeviceRef.current = puzzleDevice; localStorage.setItem('puzzleDevice', puzzleDevice); }, [puzzleDevice]);
@@ -712,7 +723,8 @@ function App() {
       return;
     }
 
-    const wantGpu = puzzleDeviceRef.current === 'gpu' && PUZZLE_GPU_AVAILABLE;
+    const native = nativeEngineRef.current;
+    const wantGpu = puzzleDeviceRef.current === 'gpu' && (PUZZLE_WEBGPU_AVAILABLE || !!native);
     const useGpu = wantGpu && puzzle.bits >= PUZZLE_GPU_MIN_BITS;
     // Видеокарта: один воркер, он сам раздаёт работу потокам GPU.
     const numWorkers = useGpu ? 1 : Math.max(1, Math.min(PUZZLE_MAX_THREADS, puzzleThreadsRef.current || 1));
@@ -745,7 +757,9 @@ function App() {
     // Создаём новые воркеры
     for (let i = 0; i < numWorkers; i++) {
       try {
-        const worker = useGpu ? new Worker('/wasm/gpuWorker.js') : await createAddressWorker();
+        const worker = useGpu
+          ? (native ? createNativeGpuWorker(native.token) : new Worker('/wasm/gpuWorker.js'))
+          : await createAddressWorker();
         const workerId = i;
 
         worker.onerror = (err) => {
@@ -759,7 +773,13 @@ function App() {
         worker.onmessage = (e) => {
           // GPU worker: adapter name, sent once the device is ready (self-test still running)
           if (e.data.puzzleInfo) {
-            setPuzzleEngineInfo({ kind: 'gpu', device: e.data.puzzleInfo.device, threads: e.data.puzzleInfo.threads, starting: true });
+            setPuzzleEngineInfo({
+              kind: 'gpu',
+              device: e.data.puzzleInfo.device,
+              backend: e.data.puzzleInfo.backend || 'WebGPU',
+              threads: e.data.puzzleInfo.threads,
+              starting: true,
+            });
             return;
           }
 
@@ -2176,7 +2196,7 @@ function App() {
                           {puzzleEngineInfo.kind === 'gpu'
                             ? (puzzleEngineInfo.starting
                                 ? t('puzzleGpuStarting')
-                                : `${t('puzzleDeviceGpu')}${puzzleEngineInfo.device ? ': ' + puzzleEngineInfo.device : ''}`)
+                                : `${t('puzzleDeviceGpu')}${puzzleEngineInfo.device ? ': ' + puzzleEngineInfo.device : ''}${puzzleEngineInfo.backend ? ' (' + puzzleEngineInfo.backend + ')' : ''}`)
                             : `${puzzleEngineInfo.smallRange ? t('puzzleGpuSmallRange') + ' ' : ''}${t('puzzleDeviceCpu')}: ${puzzleEngineInfo.threads} ${t('puzzleThreadsUnit')}`}
                         </span>
                         {autoRunning && puzzleStats.speed > 0 && !selectedPuzzle.isTest && (() => {

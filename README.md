@@ -1,38 +1,83 @@
-# BitKeys
+# BitKeys (local build)
 
-BitKeys is a tool for exploring the Bitcoin private key space. It generates Bitcoin addresses from private keys and checks their balances via the Blockchain.info API.
+A local tool for exploring the Bitcoin private key space and searching the
+[Bitcoin Puzzle](https://bitcointalk.org/index.php?topic=1306983.0) addresses.
 
-**Live Demo:** https://bitkeys.netlify.app
+This is a fork of [IlgizIlgiz/bitkee](https://github.com/IlgizIlgiz/bitkee), audited and rebuilt
+to run entirely on your own machine: the browser is only the dashboard, the search runs locally.
 
-**Telegram:** [@bitkeysapp](https://t.me/bitkeysapp)
+## Run
 
-## Features
-
-- **Manual Mode**: Navigate through pages of 128 addresses, select specific pages or positions
-- **Auto Mode**: Automatically scan random pages until a balance is found
-- **Puzzle Mode**: Search for keys to Bitcoin Puzzle addresses with real rewards
-- **History**: All found addresses with balance or transaction history are saved locally
-- **Multilingual**: English and Russian interface
-
-## Getting Started
-
-```bash
-npm install
-npm start
+```
+start.bat
 ```
 
-Open [http://localhost:3000](http://localhost:3000) to view in browser.
+It starts a server on `127.0.0.1:4780` (not reachable from the network) and opens the dashboard.
+Close the console window to stop everything.
 
-## Build
+## Search engines
 
-```bash
-npm run build
+| Device | Where it runs | Speed (measured on an RTX 5080 machine) |
+|---|---|---|
+| CPU | WebAssembly workers in the browser | about 1.7 M keys/s per core |
+| GPU | native OpenCL engine (`local/gpu`) started by the local server | about 3.6 B keys/s |
+| GPU fallback | WebGPU in the browser, used when the native engine is not installed | about 0.8 B keys/s |
+
+All three use the same method: one scalar multiplication to get a base point, then consecutive
+keys by point addition with a batched field inversion (Montgomery's trick), then SHA-256 +
+RIPEMD-160 of the compressed public key.
+
+The speed is shown live. So is the honest estimate: puzzle #71 has 2^70 keys, which is about
+ten thousand years at 3.6 B keys/s. This is a lottery ticket, not an income.
+
+## Why the results can be trusted
+
+- CPU: every derived public key is tested against k256's own scalar multiplication
+  (`wasm/btc_wasm/src/fast.rs`, 20 tests, run on every build).
+- GPU: before every search a self-test plants known keys in the real key region and requires
+  the kernel to report exactly those hits. A reported hit is re-derived on the CPU before it is shown.
+- Hash constant tables are checked against published test vectors (`node local/test-hash-tables.mjs`).
+- A found key is written to `found/found.txt` before it is sent to the dashboard, so it survives
+  a closed tab. That folder is in `.gitignore`.
+
+## If you ever find a key
+
+Do not send a normal transaction. As soon as it reaches the public mempool the public key is
+visible, and for a puzzle key (known narrow range) bots compute the private key within seconds
+and replace your transaction with a higher fee. Withdraw with a single transaction sent straight
+to a miner, bypassing the mempool. Do not paste the key anywhere and do not sign anything with it.
+
+## Privacy and network
+
+- Private keys never leave the machine. The only outgoing requests are balance and price
+  lookups to `blockchain.info` (addresses only) and Google Fonts.
+- The engine API needs a random per-start token that only the dashboard served by the local
+  server can read, so other web pages cannot drive the GPU.
+
+## Build from source
+
+Everything is built inside Docker containers, nothing is installed on the host:
+
+```
+local\build.bat        Rust tests + WASM module + the site  ->  build\
+local\setup-gpu.bat    Python environment for the native GPU engine (pyopencl, numpy)
 ```
 
-## Security
+Layout:
 
-The app runs entirely in your browser. Private keys are generated locally and never sent to any server.
+```
+start.bat                 start the local server and open the dashboard
+local/serve.mjs           local server: static site + bridge to the GPU engine
+local/gpu/engine.py       native GPU engine (host side, self-test, hit confirmation)
+local/gpu/kernel.py       OpenCL kernel source (field arithmetic, curve, hashes)
+local/gpu/secp.py         pure Python reference math used to check the GPU
+public/wasm/              WASM module, CPU worker, WebGPU fallback worker and shader
+wasm/btc_wasm/            Rust source of the WASM module, Dockerfile for the build
+src/                      the dashboard (React)
+cli/, cli-fast/           the original author's native CLI solvers (not used by this build)
+```
 
 ## Disclaimer
 
-This project is for educational purposes only. Never spend bitcoins you find — they may belong to someone else.
+Educational project. Searching random pages of the key space means looking for other people's
+wallets: never spend coins that are not yours. The puzzle addresses are a public challenge.

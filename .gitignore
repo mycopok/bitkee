@@ -58,3 +58,7 @@ puzzle_*_found.txt
 cli/target/
 cli-fast/target/
 cli-fast/puzzle_*_found.txt
+# Local GPU engine: Python environment, bytecode, found keys (never commit keys)
+local/.venv/
+__pycache__/
+found/
